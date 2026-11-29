@@ -14,6 +14,10 @@
         [--description "text"] [--priority High] [--fix-version V] [--remove-fix-version V] [--set-fix-versions "a,b"]
         [--summary "text"] [--parent DFP-2] [--due-date YYYY-MM-DD|none]
     atl <agent> jira-link DFP-1 DFP-2 [--type "blocks"]
+    atl <agent> jira-version-create <PROJECT> "name" [--description "text"] [--release-date YYYY-MM-DD]
+        [--start-date YYYY-MM-DD]
+    atl <agent> jira-component-create <PROJECT> "name" [--description "text"]
+    atl <agent> jira-components-set DFP-1 "Comp A,Comp B"|none
     atl <agent> confluence-get <page id or URL> [--storage]
     atl <agent> confluence-search "words or CQL"
     atl <agent> confluence-create <space key> "text" --title "Title" [--parent <page id>] [--storage] [--label L ...]
@@ -56,6 +60,16 @@ links there before.
 it is switched on): the table in client.py gives who may, the next status and the next assignee. With FLOW_REVIEW_GUARD
 on in basita-ops jira-agents.conf, submit waits for Architecture review green on the head of every open PR that
 mentions the issue; approve (Yousef's, FLOW_APPROVE) always does (BASITA-151). Both switches are off by default.
+`jira-version-create <PROJECT> "name"` creates a version (a Fix Version to put on issues) in BASITA, DFP, ELB or SLM,
+with an optional description (signed with the agent), release date and start date. It is idempotent: when the project
+already has a version of that name (any case) it prints that version and creates nothing. Any agent with a Jira user
+may run it (the same projects as jira-create; Jira's own Administer projects permission still decides). It reads the
+project id and the existing versions first; where the token cannot read the project (HTTP 401) it takes the id from
+one of the project's issues, and finds an existing version through the issues' Fix Versions or Jira's duplicate-name
+refusal. `jira-component-create <PROJECT> "name"` does the same for a component (a duplicate name creates nothing).
+`jira-components-set <KEY> "A,B"` sets the issue's whole component list by name (`none` empties it), and reads it
+back; the components must exist. Creating a version or a component needs the project scopes, which the agents'
+Jira tokens were made without: until Ahmed re-issues them Jira answers 401 and the error says so.
 BASITA-205 (ADR-B001): `jira-md <KEY>` writes the issue as Markdown to <DIR>/work/jira/<KEY>.md and prints only that
 path, followed by " (unchanged)" when the file already had the issue's latest `updated` (then it makes one small read
 and writes nothing). DIR is --out, else BASITA_OPS_DIR, else ~/Code/basita-ops; a folder inside the app repository
@@ -141,6 +155,9 @@ def main(argv: list[str] | None = None, token_source=keychain_token, transport=N
             "jira-dismiss",
             "jira-edit",
             "jira-link",
+            "jira-version-create",
+            "jira-component-create",
+            "jira-components-set",
             "confluence-get",
             "confluence-search",
             "confluence-create",
@@ -178,7 +195,14 @@ def main(argv: list[str] | None = None, token_source=keychain_token, transport=N
     parser.add_argument(
         "--set-labels", default=None, help='jira-edit: the whole label list, comma-separated ("" empties)'
     )
-    parser.add_argument("--description", dest="new_description", default="", help="jira-edit: the new description")
+    parser.add_argument(
+        "--description",
+        dest="new_description",
+        default="",
+        help="jira-edit: the new description; jira-version-create, jira-component-create: its description",
+    )
+    parser.add_argument("--release-date", default="", help="jira-version-create: YYYY-MM-DD")
+    parser.add_argument("--start-date", default="", help="jira-version-create: YYYY-MM-DD")
     parser.add_argument("--priority", default="", help="jira-edit: Highest, High, Medium, Low or Lowest")
     parser.add_argument("--fix-version", action="append", default=[], help="jira-edit: add a Fix Version (repeatable)")
     parser.add_argument("--remove-fix-version", action="append", default=[], help="jira-edit: remove a Fix Version")
@@ -225,11 +249,17 @@ def main(argv: list[str] | None = None, token_source=keychain_token, transport=N
         args.summary,
         args.due_date,
     )
+    project_writes = ("jira-version-create", "jira-component-create", "jira-components-set")
+    if args.command in project_writes[:2]:  # --description is theirs too
+        edit_options = tuple(o for o in edit_options if o is not args.new_description)
     if args.command != "jira-edit" and any(edit_options):
         print(f"atl: those options are for jira-edit, not {args.command}", file=sys.stderr)
         return 2
     if args.command != "jira-link" and args.link_type:
         print(f"atl: --type is for jira-link, not {args.command}", file=sys.stderr)
+        return 2
+    if (args.release_date or args.start_date) and args.command != "jira-version-create":
+        print(f"atl: --release-date and --start-date are for jira-version-create, not {args.command}", file=sys.stderr)
         return 2
     if args.label and args.command not in ("jira-create", "jira-edit", "confluence-create", "confluence-edit"):
         print(
@@ -264,6 +294,8 @@ def main(argv: list[str] | None = None, token_source=keychain_token, transport=N
         return _snapshot(args, token_source, transport)
     if args.command in ("jira-edit", "jira-link"):
         return _edit_or_link(args, token_source, transport)
+    if args.command in project_writes:
+        return _project_write(args, token_source, transport)
     if args.command in ("jira-done", "jira-wontdo"):
         return _done(args, token_source, transport, pr_source)
 
@@ -430,6 +462,14 @@ def main(argv: list[str] | None = None, token_source=keychain_token, transport=N
     return 0
 
 
+def _client(args, token_source, transport, product: str = "jira") -> AtlClient:
+    agent = args.agent.lower()
+    kwargs = {"transport": transport} if transport else {}
+    return AtlClient(
+        agent, args.cloud_id, token_source(account_for(agent, args.via), product), args.domain, via=args.via, **kwargs
+    )
+
+
 def _split(value: str | None) -> tuple | None:
     """A comma-separated list from an option: None when the option is absent, () for an empty string."""
     if value is None:
@@ -558,6 +598,48 @@ def _done(args, token_source, transport, pr_source) -> int:
         status, merged = client.jira_done(args.target, why, pr_source)
         prs = f", {len(merged)} merged PR(s)" if merged else ", no PR"
         print(f"{args.target} -> {status}{prs}, by {client.display}")
+    except AtlError as error:
+        print(f"atl: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def _project_write(args, token_source, transport) -> int:
+    """jira-version-create, jira-component-create and jira-components-set. Create is idempotent: a name the project
+    already has is printed and nothing is created (exit 0)."""
+    others = (args.mention, args.reason, args.title, args.parent, args.label, args.assignee, args.link, args.storage)
+    if args.why or args.description or any(others):
+        print(f"atl: {args.command} takes only its own arguments and options; see atl --help", file=sys.stderr)
+        return 2
+    if args.command == "jira-components-set":
+        if not args.text.strip() or args.new_description:
+            print('atl: jira-components-set needs <KEY> "Comp A,Comp B" (or none to empty the list)', file=sys.stderr)
+            return 2
+    elif not args.text.strip():
+        what = "version" if args.command == "jira-version-create" else "component"
+        print(f'atl: {args.command} needs <PROJECT> "{what} name"', file=sys.stderr)
+        return 2
+    try:
+        client = _client(args, token_source, transport)
+        if args.command == "jira-components-set":
+            names = () if args.text.strip().lower() == "none" else _split(args.text)
+            shown = client.jira_components_set(args.target, names)
+            print(f"{args.target} components: {', '.join(shown) or '(none)'}, by {client.display}")
+            return 0
+        described = f"{args.new_description.strip()} " if args.new_description.strip() else ""
+        description = f"{described}— {client.signature}"
+        if args.command == "jira-component-create":
+            made, created = client.jira_component_create(args.target, args.text, description)
+            shown = f'component {made["id"] + " " if made["id"] else ""}"{made["name"]}"'
+        else:
+            made, created = client.jira_version_create(
+                args.target, args.text, description, args.release_date, args.start_date
+            )
+            shown = f'version {made["id"] + " " if made["id"] else ""}"{made["name"]}"'
+        if created:
+            print(f"{shown} created in {args.target}, by {client.display}")
+        else:
+            print(f"{shown} already exists in {args.target}: nothing created, by {client.display}")
     except AtlError as error:
         print(f"atl: {error}", file=sys.stderr)
         return 1

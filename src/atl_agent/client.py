@@ -849,6 +849,37 @@ def _names(values, what: str) -> list[str]:
     return names
 
 
+def _check_date(value: str, what: str) -> str:
+    """A YYYY-MM-DD date, or AtlError."""
+    try:
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value or ""):
+            raise ValueError
+        datetime.date.fromisoformat(value)
+    except ValueError:
+        raise AtlError(f"'{value}' is not a {what} (YYYY-MM-DD)") from None
+    return value
+
+
+def _check_project(project: str) -> None:
+    """A project key an agent writes versions and components in (the projects agents create in)."""
+    if project not in CREATE_PROJECTS:
+        raise AtlError(f"'{project}' is not a project an agent writes in (known: {', '.join(CREATE_PROJECTS)})")
+
+
+def _jql_quote(value: str) -> str:
+    """A value as a JQL string literal."""
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+# POST /version, POST /component and the project reads need project scopes the agents' Jira tokens were
+# made without (issue and search scopes only), so Jira answers 401 "scope does not match" until Ahmed re-issues them.
+PROJECT_SCOPE_HINT = (
+    "this token has no scope for Jira project versions or components (it was made with issue scopes only): "
+    "Ahmed adds the project scopes (classic manage:jira-project, or the granular project/version/component ones) "
+    "when he re-issues the token"
+)
+
+
 # Jira Cloud's four built-in link types (name, outward phrase, inward phrase). jira_link_typed maps a name or phrase
 # to one of these without reading /rest/api/3/issueLinkType, which the agents' tokens often can't read; any other
 # name still goes through that read.
@@ -1321,6 +1352,143 @@ class AtlClient:
                 continue
             relations.append(found["type"]["outward" if outward else "inward"])
         return relations
+
+    def _project_write(self, method: str, path: str, payload: dict) -> dict:
+        """A write on a project's versions or components. A 401 or 403 says which scope is missing."""
+        try:
+            return self._call(method, "jira", path, payload)
+        except AtlError as error:
+            if "HTTP 401" in str(error) or "HTTP 403" in str(error):
+                raise AtlError(f"{error}\n{PROJECT_SCOPE_HINT}") from None
+            raise
+
+    def _first_issue_project_id(self, project: str) -> str:
+        """The project's id read from one of its issues: the issue scopes work where the project read does not."""
+        found = self.jira_jql(f"project = {project} ORDER BY created ASC", limit=1)["issues"]
+        if not found:
+            raise AtlError(
+                f"could not read the id of project {project}: the project read is refused and it has no issue"
+            )
+        fields = self._call("GET", "jira", f"/rest/api/3/issue/{found[0]['key']}?fields=project")["fields"]
+        return str(fields["project"]["id"])
+
+    def jira_project_id(self, project: str) -> str:
+        """A project key's id: GET /project/<KEY>, or, when that read is refused (401/403), the project of its first
+        issue. A 404 means there is no such project. Reads only."""
+        _check_project(project)
+        try:
+            return str(self._call("GET", "jira", f"/rest/api/3/project/{project}")["id"])
+        except AtlError as error:
+            if "HTTP 404" in str(error):
+                raise AtlError(
+                    f"unknown project '{project}': Jira has no such project (or this account cannot see it)"
+                ) from None
+            if "HTTP 401" not in str(error) and "HTTP 403" not in str(error):
+                raise
+        return self._first_issue_project_id(project)
+
+    def jira_find_version(self, project: str, name: str) -> dict | None:
+        """The project's version called `name` (case-insensitive: Jira keeps names unique that way) as
+        {"id", "name", "released"}, or None.
+
+        Reads the project's versions (GET /project/<KEY>/version, paginated). Agent tokens often lack that scope (HTTP
+        401), so then it falls back to the Fix Versions of the issues: the first issue in the project with that Fix
+        Version names the version and its id. That fallback cannot see a version no issue uses yet, so None then means
+        "not seen", and jira_version_create still relies on Jira refusing a duplicate name. Reads only."""
+        _check_project(project)
+        wanted = name.strip().casefold()
+        start = 0
+        try:
+            while True:
+                page = self._call("GET", "jira", f"/rest/api/3/project/{project}/version?startAt={start}&maxResults=50")
+                for version in page.get("values", []):
+                    if version.get("name", "").casefold() == wanted:
+                        return {k: version.get(k) for k in ("id", "name", "released")}
+                start += len(page.get("values", []))
+                if page.get("isLast", True) or not page.get("values"):
+                    return None
+        except AtlError as error:
+            if "HTTP 401" not in str(error) and "HTTP 403" not in str(error):
+                raise
+        found = self.jira_jql(f"project = {project} AND fixVersion = {_jql_quote(name.strip())}", limit=1)["issues"]
+        if not found:
+            return None
+        versions = self._call("GET", "jira", f"/rest/api/3/issue/{found[0]['key']}?fields=fixVersions")["fields"]
+        for version in versions.get("fixVersions") or []:
+            if version.get("name", "").casefold() == wanted:
+                return {k: version.get(k) for k in ("id", "name", "released")}
+        return None
+
+    def jira_version_create(
+        self, project: str, name: str, description: str = "", release_date: str = "", start_date: str = ""
+    ) -> tuple[dict, bool]:
+        """Create a version in a project and return (version, created). If the project already has a version with
+        that name (any case) nothing is created and created is False: running it twice is safe. The id comes from
+        POST /version, or from the project's versions or its issues when it already exists (None if no read allows it).
+        `description` is stored as given, so the caller signs it. Needs the project-version write scope
+        (classic manage:jira-project) and Jira's own Administer projects permission; without them Jira answers 401 or
+        403 and the error says so. Never deletes or edits a version."""
+        _check_project(project)
+        name = name.strip()
+        if not name or "\n" in name or len(name) > 255:
+            raise AtlError("the version name must be one line of 1 to 255 characters")
+        body: dict = {"name": name}
+        if description.strip():
+            body["description"] = description.strip()
+        if release_date:
+            body["releaseDate"] = _check_date(release_date, "release date")
+        if start_date:
+            body["startDate"] = _check_date(start_date, "start date")
+        if release_date and start_date and start_date > release_date:
+            raise AtlError("the start date is after the release date")
+        project_id = self.jira_project_id(project)
+        found = self.jira_find_version(project, name)
+        if found:
+            return found, False
+        body["projectId"] = int(project_id)
+        try:
+            made = self._project_write("POST", "/rest/api/3/version", body)
+        except AtlError as error:
+            if "HTTP 400" in str(error) and "already exists" in str(error).lower():  # created meanwhile, or unseen
+                return self.jira_find_version(project, name) or {"id": None, "name": name, "released": None}, False
+            raise
+        return {"id": made.get("id"), "name": made.get("name", name), "released": made.get("released")}, True
+
+    def jira_component_create(self, project: str, name: str, description: str = "") -> tuple[dict, bool]:
+        """Create a component in a project and return (component, created). A name the project already has (Jira
+        answers 400 "already exists") creates nothing and returns created False. Needs the project-component write
+        scope; without it Jira answers 401 and the error says so. Never deletes or edits a component."""
+        _check_project(project)
+        name = name.strip()
+        if not name or "\n" in name or len(name) > 255:
+            raise AtlError("the component name must be one line of 1 to 255 characters")
+        body = {"name": name, "project": project}
+        if description.strip():
+            body["description"] = description.strip()
+        try:
+            made = self._project_write("POST", "/rest/api/3/component", body)
+        except AtlError as error:
+            if "HTTP 400" in str(error) and "already exists" in str(error).lower():
+                return {"id": None, "name": name}, False
+            raise
+        return {"id": made.get("id"), "name": made.get("name", name)}, True
+
+    def jira_components_set(self, issue: str, components: tuple) -> list[str]:
+        """Set an issue's whole component list by name (`()` empties it), read it back and return the names Jira now
+        shows. The components must already exist in the issue's project (Jira answers 400 otherwise). It uses the
+        issue edit scope, not the project one. Never deletes a component."""
+        _check_issue(issue)
+        names = list(dict.fromkeys(_names(components, "component")))
+        self._call(
+            "PUT", "jira", f"/rest/api/3/issue/{issue}", {"fields": {"components": [{"name": n} for n in names]}}
+        )
+        now = (
+            self._call("GET", "jira", f"/rest/api/3/issue/{issue}?fields=components")["fields"].get("components") or []
+        )
+        shown = [c.get("name", "") for c in now]
+        if sorted(n.casefold() for n in shown) != sorted(n.casefold() for n in names):
+            raise AtlError(f"components were sent, but {issue} now shows: {', '.join(shown) or '(none)'}")
+        return shown
 
     def jira_status(self, issue: str) -> dict:
         """The issue's status: {"name": ..., "category": "new" | "indeterminate" | "done"}.
