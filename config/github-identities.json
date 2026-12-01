@@ -101,7 +101,7 @@
       "bot_id": 352000396,
       "keychain": "basita-gh-adam-app",
       "installations": {
-        "basitasolutions": {"id": 178210706, "repos": ["basita-ops"]},
+        "basitasolutions": {"id": 178210706, "repos": ["basita-ops", "elbayoumy-farm-nutrition-platform"]},
         "ahmedoraby-eng": {"id": 179708242, "repos": ["engineering-playbook"]}
       },
       "manifest": {"name": "basita-adam", "public": true, "description": "Adam (Basita AI): documents, pull requests and pushes to adam/* branches"}
@@ -116,7 +116,7 @@
       "bot_id": 352001471,
       "keychain": "basita-gh-nora-app",
       "installations": {
-        "basitasolutions": {"id": 178211748, "repos": ["basita-ops"]},
+        "basitasolutions": {"id": 178211748, "repos": ["basita-ops", "elbayoumy-farm-nutrition-platform"]},
         "ahmedoraby-eng": {"id": 179709305, "repos": ["engineering-playbook"]}
       },
       "manifest": {"name": "basita-nora", "public": true, "description": "Nora (Basita AI): documents, pull requests and pushes to nora/* branches"}
