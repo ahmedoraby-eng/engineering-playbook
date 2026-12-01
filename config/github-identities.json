@@ -145,7 +145,7 @@
       "bot_id": 352002984,
       "keychain": "basita-gh-yousef-docs-app",
       "installations": {
-        "basitasolutions": {"id": 178212701, "repos": ["basita-ops"]},
+        "basitasolutions": {"id": 178212701, "repos": ["basita-ops", "elbayoumy-farm-nutrition-platform"]},
         "ahmedoraby-eng": {"id": 179709388, "repos": ["engineering-playbook", "smart-library-management-system"]}
       },
       "manifest": {"name": "basita-yousef-docs", "public": true, "description": "Yousef (Basita AI): his documents, their pull requests and pushes to yousef/* branches. He reviews as basita-yousef"}
