@@ -585,3 +585,30 @@ def test_check_3_passes_on_state_green_for_the_head(mode, cls):
     result = checked(github)
     assert result.failures == []
     assert any(f"state=green on that head (mode {mode}, class {cls})" in p for p in result.passed)
+
+
+def _guard(run_id, conclusion, status="completed", app=1):
+    return {"id": run_id, "app": {"id": app}, "name": "ai-guard", "status": status, "conclusion": conclusion}
+
+
+@pytest.mark.parametrize(
+    ("runs", "why"),
+    [
+        # A stale failure that a newer run replaced (engineering-playbook#79), in either listing order.
+        ([_guard(10, "failure"), _guard(11, "success")], None),
+        ([_guard(11, "success"), _guard(10, "failure")], None),
+        # A newer failure, or a newer run still going, after a pass.
+        ([_guard(10, "success"), _guard(11, "failure")], "ai-guard (failure)"),
+        ([_guard(11, None, status="queued"), _guard(10, "success")], "ai-guard (queued)"),
+        # Another app's check of the same name is its own check.
+        ([_guard(10, "failure", app=2), _guard(11, "success")], "ai-guard (failure)"),
+    ],
+)
+def test_only_the_newest_run_of_a_check_name_counts(runs, why):
+    github = FakeGitHub()
+    github.runs = github.runs + runs
+    failures = checked(github).failures
+    if why is None:
+        assert failures == []
+    else:
+        assert any(why in f for f in failures), failures
