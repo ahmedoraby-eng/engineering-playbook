@@ -161,7 +161,7 @@ def test_ready_for_a_subtask_uses_its_parents_version():
 
 def test_the_scope_file_is_valid_and_matches_the_rule():
     scope = load_scope()
-    assert scope["projects"] == ["DFP", "ELB"]
+    assert scope["projects"] == ["DFP", "ELB", "MOFA"]
     assert scope["issue_types"] == ["Story", "Task", "Bug", "Subtask"]
     assert set(scope["exclude_labels"]) == {"milestone", "project-plan", "ahmed-decision"}
     assert "In Development" in scope["guarded_statuses"] and "Ready for Development" in scope["ready_statuses"]
@@ -191,3 +191,10 @@ def test_unready_is_adams_and_leaves_only_ready_for_development():
     )
     with pytest.raises(AtlError, match="only leaves 'Ready for Development'"):
         client(transport, "adam").jira_flow("DFP-5", "unready")
+
+
+def test_mofa_is_in_the_fix_version_scope():
+    scope = load_scope()
+    assert in_scope("MOFA-1", "Story", [], scope) and in_scope("MOFA-2", "Bug", [], scope)
+    assert not in_scope("MOFA-1", "Epic", [], scope)
+    assert not in_scope("MOFA-1", "Task", ["project-plan"], scope)

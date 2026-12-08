@@ -73,6 +73,8 @@ def pause_files() -> list[str]:
     if extra and os.path.expanduser(extra) not in files:
         files.append(os.path.expanduser(extra))
     return files
+
+
 PAUSE_EXEMPT = {"sync"}
 PAUSE_MESSAGE = (
     "GitHub pushes paused until the Mac runner is live (BASITA-233): commit locally and say "
@@ -87,6 +89,8 @@ def refuse_if_paused(name: str, permissions: dict) -> None:
     for path in pause_files():
         if os.path.exists(path):
             raise IdentityError(f"refused: {PAUSE_MESSAGE} ({path} exists)")
+
+
 CLEARED = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GIT_ASKPASS", "SSH_ASKPASS")
 # Anything that could log the token or slip config in front of git's -c options.
 CLEARED_PREFIXES = (
