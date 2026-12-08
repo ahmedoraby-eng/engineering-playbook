@@ -368,8 +368,15 @@ def snapshot_marker(issue: str) -> str:
     return f"work/jira/{issue}.md"
 
 
+def is_mofa(issue: str) -> bool:
+    return issue.split("-")[0] == "MOFA"
+
+
 def snapshot_comment(issue: str) -> str:
-    """The one comment that tells agents where the issue's snapshot is (ADR-B001 decision 5)."""
+    """The one comment that tells agents where the issue's snapshot is (ADR-B001 decision 5). A MOFA issue's names no
+    basita-ops path and no GitHub link: its copy lives in the project folder given with --out."""
+    if is_mofa(issue):
+        return f"ملف التيكت للـ agents: {snapshot_marker(issue)} في فولدر المشروع (يتحدث تلقائياً؛ Jira هو المرجع)"
     return (
         f"ملف التيكت للـ agents: basita-ops/{snapshot_marker(issue)} (يتحدث تلقائياً؛ Jira هو المرجع) "
         f"https://github.com/basitasolutions/basita-ops/blob/main/{snapshot_marker(issue)}"
@@ -397,6 +404,36 @@ def refuse_app_repo(folder: Path, run: Callable = subprocess.run) -> None:
             raise AtlError(f"could not tell whether {place} is the app repository: {error}") from None
         if result.returncode == 0 and APP_REPO in (result.stdout or "").lower():
             raise AtlError(f"{place} is the app repository ({APP_REPO}): a Jira snapshot never goes there (AC4)")
+
+
+def refuse_basita_ops(folder: Path, run: Callable = subprocess.run) -> None:
+    """AtlError when `folder` is inside basita-ops (its default folder, BASITA_OPS_DIR, or a repository whose origin is
+    basita-ops). MOFA text never goes there (Ahmed, 08/12/2026)."""
+    homes = {Path.home() / "Code" / "basita-ops"}
+    if os.environ.get("BASITA_OPS_DIR"):
+        homes.add(Path(os.environ["BASITA_OPS_DIR"]).expanduser())
+    for home in homes:
+        home = home.resolve()
+        if folder == home or home in folder.parents:
+            raise AtlError(f"{folder} is inside basita-ops: MOFA ticket text never goes there")
+    env = {name: value for name, value in os.environ.items() if name not in ("GIT_DIR", "GIT_WORK_TREE")}
+    for place in [folder, *folder.parents]:
+        if not (place / ".git").exists():
+            continue
+        try:
+            result = run(
+                ["git", "-C", str(place), "remote", "get-url", "origin"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                env=env,
+            )
+        except OSError:
+            return
+        except subprocess.SubprocessError as error:
+            raise AtlError(f"could not tell whether {place} is basita-ops: {error}") from None
+        if result.returncode == 0 and "basita-ops" in (result.stdout or "").lower():
+            raise AtlError(f"{place} is basita-ops: MOFA ticket text never goes there")
 
 
 def _snapshot_updated(path: Path) -> str | None:
@@ -558,14 +595,18 @@ ENGINEER_ACCOUNTS = (
     "712020:dd45049f-7336-4c37-9f99-e8665102ed92",  # Haya
 )
 LAST_ENGINEER = "last engineer"
+# MOFA (Ahmed, 08/12/2026): an internal project mirrored in Jira; same scope as SLM.
 # SLM (Smart Library, Ahmed 24/11/2026): a separate personal engagement. It is only here so agents can create and edit
 # issues; it is not in the Fix Version scope, the pickup queue or the DFP flow.
-CREATE_PROJECTS = ("BASITA", "DFP", "ELB", "SLM")
+CREATE_PROJECTS = ("BASITA", "DFP", "ELB", "SLM", "MOFA")
 # What an agent writes -> Jira's name for the type. These projects call it Subtask.
 CREATE_TYPES = {"Story": "Story", "Task": "Task", "Bug": "Bug", "Sub-task": "Subtask", "Subtask": "Subtask"}
 BUG_ENGINEERS = ("malek", "haya")
 BUG_DIRECT_STATUS = "Ready for Development"
-EPIC_CREATORS = {"nora": CREATE_PROJECTS, "sherif": ("BASITA",), "adam": ("SLM",)}
+# MOFA runs DFP's lanes (Ahmed 08/12/2026) but has no GitHub merge: its work closes through the ADO mirror. Where a rule
+# says "DFP" for the flow, the lanes or the Fix Version, MOFA is the same.
+DFP_LIKE = ("DFP", "MOFA")
+EPIC_CREATORS = {"nora": CREATE_PROJECTS, "sherif": ("BASITA",), "adam": ("SLM", "MOFA")}
 ASSIGNERS = ("adam", "nora", "sherif", "salma")
 # People and agents with a Jira seat. Maya has none (her work goes to Sherif with the label agent-maya). Basel has his
 # own seat since 18/11/2026 and Talia a Jira-only one since 19/11/2026 (Ahmed; BASITA-247). Talia has no Confluence
@@ -640,7 +681,12 @@ AGENTS_CONF = Path.home() / "Code" / "basita-ops" / "jira-agents.conf"
 
 # jira-done (BASITA-178; Ahmed, 03/11/2026, operating model 4 "Moving one's own issues"): a lead moves its own issue
 # from In Progress to Done when the work has no PR. DFP keeps jira-flow and the merge (4.1 item 7), so it is not here.
-DONE_PROJECTS = ("BASITA", "ELB")
+# SLM (Smart Library, Ahmed 25/11/2026, SLM-11) too: its only Done-category status is Released (DONE_STATUS).
+DONE_PROJECTS = ("BASITA", "ELB", "SLM")
+# Project -> the Done-category status jira-done and a `Closes` merge move an issue to. Others take "Done", or the first.
+DONE_STATUS = {"SLM": "Released"}
+# jira-wontdo stays with BASITA and ELB: SLM's only Done status is Released, which would read as delivered.
+WONTDO_PROJECTS = ("BASITA", "ELB")
 # An agent with no Jira seat -> the agent whose user it works through. Its issues are assigned to that user and carry
 # the label agent-<name> (jira-agents.conf FOCAL_AGENT and ROUTED_AGENTS in basita-ops).
 ROUTED_THROUGH = {"maya": "sherif"}
@@ -670,6 +716,7 @@ PR_REPOS = (
     "basitasolutions/basita-ops",
     "basitasolutions/elbayoumy-farm-nutrition-platform",
     "ahmedoraby-eng/engineering-playbook",
+    "ahmedoraby-eng/smart-library-management-system",  # SLM (SLM-11)
 )
 # PRs read per repository. A repository that returns this many may have more, so jira-done can't be sure and refuses.
 PR_LIST_LIMIT = 1000
@@ -1444,6 +1491,8 @@ class AtlClient:
         folder = root.joinpath(*SNAPSHOT_FOLDER)
         place = next(p for p in [folder, *folder.parents] if p.exists())
         refuse_app_repo(place, run)
+        if is_mofa(issue):
+            refuse_basita_ops(root, run)
         path = folder / f"{issue}.md"
         archive = folder / f"{issue}.full.md"
         updated = self._call("GET", "jira", f"/rest/api/3/issue/{issue}?fields=updated")["fields"].get("updated")
@@ -1572,8 +1621,9 @@ class AtlClient:
             raise AtlError(f"{issue}: already has the '{PICKED_LABEL}' label, not picking it up again")
         if in_testing_queue and self.agent != "salma":
             raise AtlError(f"{issue}: '{status}' is Salma's queue, {self.display} does not pull from it")
-        if self.agent == "salma" and issue.startswith("DFP-") and not in_testing_queue:
-            raise AtlError(f"{issue}: in DFP Salma pulls only from 'Ready for Testing', not '{status}'")
+        if self.agent == "salma" and issue.startswith(tuple(f"{p}-" for p in DFP_LIKE)) and not in_testing_queue:
+            lane = issue[: issue.index("-")]
+            raise AtlError(f"{issue}: in {lane} Salma pulls only from 'Ready for Testing', not '{status}'")
         if not in_testing_queue and fields["status"]["statusCategory"]["key"] != "new":
             raise AtlError(f"{issue}: status is '{status}', an agent only starts issues in To Do")
         self._require_fix_version(issue, fields)
@@ -1693,7 +1743,7 @@ class AtlClient:
     def jira_done(self, issue: str, why: str, prs: Callable[[str], list[dict]] = github_prs) -> tuple[str, list[dict]]:
         """A lead's own issue from In Progress to Done, for work with no open PR (BASITA-178; Ahmed, 03/11/2026).
 
-        Refuses: a project other than BASITA or ELB (DFP keeps jira-flow and the merge); an Epic; an issue not
+        Refuses: a project other than BASITA, ELB or SLM (DFP keeps jira-flow and the merge); an Epic; an issue not
         assigned to this agent (Maya's: assigned to Sherif, with the label agent-maya, run with --via sherif); a
         status outside the In Progress category; an issue held for Ahmed (needs-ahmed); any open PR that mentions it,
         since PR work closes through `Closes` on merge; and PRs it can't read (fail closed). An issue with no PR, or
@@ -1705,10 +1755,10 @@ class AtlClient:
         if not ISSUE_KEY.match(issue):
             raise AtlError(f"'{issue}' is not an issue key")
         project = issue.split("-")[0]
-        if project == "DFP":
-            raise AtlError(f"{issue}: DFP issues move through jira-flow and close on the merge, not with jira-done")
+        if project in DFP_LIKE:
+            raise AtlError(f"{issue}: {project} issues move through jira-flow, not with jira-done")
         if project not in DONE_PROJECTS:
-            raise AtlError(f"{issue}: jira-done is for {' and '.join(DONE_PROJECTS)} issues only")
+            raise AtlError(f"{issue}: jira-done is for {', '.join(DONE_PROJECTS)} issues only")
         why = why.strip()
         if not why:
             raise AtlError("say what was delivered, with --why")
@@ -1733,7 +1783,10 @@ class AtlClient:
         options = [t for t in moves if t["to"]["statusCategory"]["key"] == "done"]
         if not options:
             raise AtlError(f"{issue}: no transition to a Done status is available from '{status['name']}'")
-        chosen = next((t for t in options if t["to"]["name"] == "Done"), options[0])
+        target = DONE_STATUS.get(project, "Done")
+        chosen = next((t for t in options if t["to"]["name"] == target), None if project in DONE_STATUS else options[0])
+        if chosen is None:
+            raise AtlError(f"{issue}: no transition to '{target}' is available from '{status['name']}'")
         if merged:
             listed = "\n".join(p.get("url") or f"{p.get('repo')}#{p.get('number')}" for p in merged)
             trail = f"Every pull request that mentions {issue} is merged:\n{listed}"
@@ -1771,10 +1824,10 @@ class AtlClient:
         if not ISSUE_KEY.match(issue):
             raise AtlError(f"'{issue}' is not an issue key")
         project = issue.split("-")[0]
-        if project == "DFP":
-            raise AtlError(f"{issue}: DFP issues move through jira-flow and close on the merge, not with jira-wontdo")
-        if project not in DONE_PROJECTS:
-            raise AtlError(f"{issue}: jira-wontdo is for {' and '.join(DONE_PROJECTS)} issues only")
+        if project in DFP_LIKE:
+            raise AtlError(f"{issue}: {project} issues move through jira-flow, not with jira-wontdo")
+        if project not in WONTDO_PROJECTS:
+            raise AtlError(f"{issue}: jira-wontdo is for {' and '.join(WONTDO_PROJECTS)} issues only")
         why = why.strip()
         if not why:
             raise AtlError("say why it is cancelled, with --why")
@@ -1867,7 +1920,7 @@ class AtlClient:
             current = fields["status"]["name"]
             raise AtlError(f"{issue}: status is '{current}', an agent only readies issues in Refinement")
         account = ""
-        if issue.startswith("DFP-"):
+        if issue.startswith(tuple(f"{p}-" for p in DFP_LIKE)):
             if not assignee:
                 raise AtlError(f"{issue}: name who gets it, with --assignee, or it waits on {self.display}")
             if assignee.lower() in READY_NOT_FOR:
@@ -1955,8 +2008,8 @@ class AtlClient:
         step = FLOW.get(action)
         if not step:
             raise AtlError(f"unknown action '{action}' (known: {', '.join(FLOW)})")
-        if not issue.startswith("DFP-"):
-            raise AtlError(f"{issue}: jira-flow is for DFP only")
+        if not issue.startswith(tuple(f"{p}-" for p in DFP_LIKE)):
+            raise AtlError(f"{issue}: jira-flow is for DFP only (and MOFA, which runs the same lanes)")
         if self.agent not in step["agents"]:
             raise AtlError(f"{action} is for {' or '.join(a.capitalize() for a in step['agents'])}, not {self.display}")
         switch = step.get("switch")

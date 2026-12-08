@@ -549,7 +549,15 @@ def _snapshot(args, token_source, transport) -> int:
     if args.text or args.why or args.description or any(others):
         print(f"atl: {args.command} takes the issue key, and --out DIR only", file=sys.stderr)
         return 2
-    out = args.out or os.environ.get("BASITA_OPS_DIR") or os.path.join(os.path.expanduser("~"), "Code", "basita-ops")
+    mofa = args.target.split("-")[0] == "MOFA"
+    if mofa:  # MOFA text never goes to basita-ops: only an explicit --out, never the default or BASITA_OPS_DIR
+        out = args.out or ""
+        if not out and args.command == "jira-md":
+            print("atl: jira-md for a MOFA issue needs --out DIR (never basita-ops)", file=sys.stderr)
+            return 2
+    else:
+        default = os.path.join(os.path.expanduser("~"), "Code", "basita-ops")
+        out = args.out or os.environ.get("BASITA_OPS_DIR") or default
     try:
         agent = args.agent.lower()
         kwargs = {"transport": transport} if transport else {}
@@ -566,7 +574,7 @@ def _snapshot(args, token_source, transport) -> int:
             print(result["path"] + ("" if result["changed"] else " (unchanged)"))
             return 0
         # jira-get: reading never fails for want of the folder or of the link comment.
-        if not os.path.isdir(os.path.expanduser(out)):
+        if not out or not os.path.isdir(os.path.expanduser(out)):
             sys.stdout.write(client.jira_md_text(args.target))
             print("jira-get: no basita-ops folder here; printed the ticket without saving a snapshot", file=sys.stderr)
             return 0
