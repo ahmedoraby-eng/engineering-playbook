@@ -366,8 +366,15 @@ def snapshot_marker(issue: str) -> str:
     return f"work/jira/{issue}.md"
 
 
+def is_mofa(issue: str) -> bool:
+    return issue.split("-")[0] == "MOFA"
+
+
 def snapshot_comment(issue: str) -> str:
-    """The one comment that tells agents where the issue's snapshot is (ADR-B001 decision 5)."""
+    """The one comment that tells agents where the issue's snapshot is (ADR-B001 decision 5). A MOFA issue's names no
+    basita-ops path and no GitHub link: its copy lives in the project folder given with --out."""
+    if is_mofa(issue):
+        return f"ملف التيكت للـ agents: {snapshot_marker(issue)} في فولدر المشروع (يتحدث تلقائياً؛ Jira هو المرجع)"
     return (
         f"ملف التيكت للـ agents: basita-ops/{snapshot_marker(issue)} (يتحدث تلقائياً؛ Jira هو المرجع) "
         f"https://github.com/basitasolutions/basita-ops/blob/main/{snapshot_marker(issue)}"
@@ -395,6 +402,36 @@ def refuse_app_repo(folder: Path, run: Callable = subprocess.run) -> None:
             raise AtlError(f"could not tell whether {place} is the app repository: {error}") from None
         if result.returncode == 0 and APP_REPO in (result.stdout or "").lower():
             raise AtlError(f"{place} is the app repository ({APP_REPO}): a Jira snapshot never goes there (AC4)")
+
+
+def refuse_basita_ops(folder: Path, run: Callable = subprocess.run) -> None:
+    """AtlError when `folder` is inside basita-ops (its default folder, BASITA_OPS_DIR, or a repository whose origin is
+    basita-ops). MOFA text never goes there (Ahmed, 08/12/2026)."""
+    homes = {Path.home() / "Code" / "basita-ops"}
+    if os.environ.get("BASITA_OPS_DIR"):
+        homes.add(Path(os.environ["BASITA_OPS_DIR"]).expanduser())
+    for home in homes:
+        home = home.resolve()
+        if folder == home or home in folder.parents:
+            raise AtlError(f"{folder} is inside basita-ops: MOFA ticket text never goes there")
+    env = {name: value for name, value in os.environ.items() if name not in ("GIT_DIR", "GIT_WORK_TREE")}
+    for place in [folder, *folder.parents]:
+        if not (place / ".git").exists():
+            continue
+        try:
+            result = run(
+                ["git", "-C", str(place), "remote", "get-url", "origin"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                env=env,
+            )
+        except OSError:
+            return
+        except subprocess.SubprocessError as error:
+            raise AtlError(f"could not tell whether {place} is basita-ops: {error}") from None
+        if result.returncode == 0 and "basita-ops" in (result.stdout or "").lower():
+            raise AtlError(f"{place} is basita-ops: MOFA ticket text never goes there")
 
 
 def _snapshot_updated(path: Path) -> str | None:
@@ -556,14 +593,18 @@ ENGINEER_ACCOUNTS = (
     "712020:dd45049f-7336-4c37-9f99-e8665102ed92",  # Haya
 )
 LAST_ENGINEER = "last engineer"
+# MOFA (Ahmed, 08/12/2026): an internal project mirrored in Jira; same scope as SLM.
 # SLM (Smart Library, Ahmed 24/11/2026): a separate personal engagement. It is only here so agents can create and edit
 # issues; it is not in the Fix Version scope, the pickup queue or the DFP flow.
-CREATE_PROJECTS = ("BASITA", "DFP", "ELB", "SLM")
+CREATE_PROJECTS = ("BASITA", "DFP", "ELB", "SLM", "MOFA")
 # What an agent writes -> Jira's name for the type. These projects call it Subtask.
 CREATE_TYPES = {"Story": "Story", "Task": "Task", "Bug": "Bug", "Sub-task": "Subtask", "Subtask": "Subtask"}
 BUG_ENGINEERS = ("malek", "haya")
 BUG_DIRECT_STATUS = "Ready for Development"
-EPIC_CREATORS = {"nora": CREATE_PROJECTS, "sherif": ("BASITA",), "adam": ("SLM",)}
+# MOFA runs DFP's lanes (Ahmed 08/12/2026) but has no GitHub merge: its work closes through the ADO mirror. Where a rule
+# says "DFP" for the flow, the lanes or the Fix Version, MOFA is the same.
+DFP_LIKE = ("DFP", "MOFA")
+EPIC_CREATORS = {"nora": CREATE_PROJECTS, "sherif": ("BASITA",), "adam": ("SLM", "MOFA")}
 ASSIGNERS = ("adam", "nora", "sherif", "salma")
 # People and agents with a Jira seat. Maya has none (her work goes to Sherif with the label agent-maya). Basel has his
 # own seat since 18/11/2026 and Talia a Jira-only one since 19/11/2026 (Ahmed; BASITA-247). Talia has no Confluence
@@ -1443,6 +1484,8 @@ class AtlClient:
         folder = root.joinpath(*SNAPSHOT_FOLDER)
         place = next(p for p in [folder, *folder.parents] if p.exists())
         refuse_app_repo(place, run)
+        if is_mofa(issue):
+            refuse_basita_ops(root, run)
         path = folder / f"{issue}.md"
         archive = folder / f"{issue}.full.md"
         updated = self._call("GET", "jira", f"/rest/api/3/issue/{issue}?fields=updated")["fields"].get("updated")
@@ -1569,8 +1612,9 @@ class AtlClient:
             raise AtlError(f"{issue}: already has the '{PICKED_LABEL}' label, not picking it up again")
         if in_testing_queue and self.agent != "salma":
             raise AtlError(f"{issue}: '{status}' is Salma's queue, {self.display} does not pull from it")
-        if self.agent == "salma" and issue.startswith("DFP-") and not in_testing_queue:
-            raise AtlError(f"{issue}: in DFP Salma pulls only from 'Ready for Testing', not '{status}'")
+        if self.agent == "salma" and issue.startswith(tuple(f"{p}-" for p in DFP_LIKE)) and not in_testing_queue:
+            lane = issue[: issue.index("-")]
+            raise AtlError(f"{issue}: in {lane} Salma pulls only from 'Ready for Testing', not '{status}'")
         if not in_testing_queue and fields["status"]["statusCategory"]["key"] != "new":
             raise AtlError(f"{issue}: status is '{status}', an agent only starts issues in To Do")
         moves = self._call("GET", "jira", f"/rest/api/3/issue/{issue}/transitions").get("transitions", [])
@@ -1677,8 +1721,8 @@ class AtlClient:
         if not ISSUE_KEY.match(issue):
             raise AtlError(f"'{issue}' is not an issue key")
         project = issue.split("-")[0]
-        if project == "DFP":
-            raise AtlError(f"{issue}: DFP issues move through jira-flow and close on the merge, not with jira-done")
+        if project in DFP_LIKE:
+            raise AtlError(f"{issue}: {project} issues move through jira-flow, not with jira-done")
         if project not in DONE_PROJECTS:
             raise AtlError(f"{issue}: jira-done is for {', '.join(DONE_PROJECTS)} issues only")
         why = why.strip()
@@ -1746,8 +1790,8 @@ class AtlClient:
         if not ISSUE_KEY.match(issue):
             raise AtlError(f"'{issue}' is not an issue key")
         project = issue.split("-")[0]
-        if project == "DFP":
-            raise AtlError(f"{issue}: DFP issues move through jira-flow and close on the merge, not with jira-wontdo")
+        if project in DFP_LIKE:
+            raise AtlError(f"{issue}: {project} issues move through jira-flow, not with jira-wontdo")
         if project not in WONTDO_PROJECTS:
             raise AtlError(f"{issue}: jira-wontdo is for {' and '.join(WONTDO_PROJECTS)} issues only")
         why = why.strip()
@@ -1838,7 +1882,7 @@ class AtlClient:
             current = fields["status"]["name"]
             raise AtlError(f"{issue}: status is '{current}', an agent only readies issues in Refinement")
         account = ""
-        if issue.startswith("DFP-"):
+        if issue.startswith(tuple(f"{p}-" for p in DFP_LIKE)):
             if not assignee:
                 raise AtlError(f"{issue}: name who gets it, with --assignee, or it waits on {self.display}")
             if assignee.lower() in READY_NOT_FOR:
@@ -1918,8 +1962,8 @@ class AtlClient:
         step = FLOW.get(action)
         if not step:
             raise AtlError(f"unknown action '{action}' (known: {', '.join(FLOW)})")
-        if not issue.startswith("DFP-"):
-            raise AtlError(f"{issue}: jira-flow is for DFP only")
+        if not issue.startswith(tuple(f"{p}-" for p in DFP_LIKE)):
+            raise AtlError(f"{issue}: jira-flow is for DFP only (and MOFA, which runs the same lanes)")
         if self.agent not in step["agents"]:
             raise AtlError(f"{action} is for {' or '.join(a.capitalize() for a in step['agents'])}, not {self.display}")
         switch = step.get("switch")
