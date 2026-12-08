@@ -22,6 +22,7 @@ from pathlib import Path
 
 from .client import (
     BUG_DIRECT_STATUS,
+    DFP_LIKE,
     FLOW,
     JIRA_ACCOUNTS,
     LAST_ENGINEER,
@@ -239,6 +240,7 @@ def main(argv: list[str] | None = None, token_source=keychain_token, transport=N
     parser = argparse.ArgumentParser(prog="flowchart", description=__doc__.split("\n")[0])
     parser.add_argument("command", nargs="?", choices=["check"], help="check: compare with Jira (read-only)")
     parser.add_argument("--write", action="store_true", help=f"write the picture to {PICTURE.name}")
+    parser.add_argument("--project", default="DFP", choices=DFP_LIKE, help="check: DFP (default) or MOFA, same lanes")
     parser.add_argument("--agent", default="malek", help="check: whose token reads Jira (default malek)")
     parser.add_argument("--cloud-id", default=default_cloud_id())
     args = parser.parse_args(argv)
@@ -246,7 +248,7 @@ def main(argv: list[str] | None = None, token_source=keychain_token, transport=N
         try:
             kwargs = {"transport": transport} if transport else {}
             client = AtlClient(args.agent, args.cloud_id, token_source(args.agent, "jira"), **kwargs)
-            report, ok = check(client)
+            report, ok = check(client, args.project)
         except AtlError as error:
             print(f"atl: {error}", file=sys.stderr)
             return 1

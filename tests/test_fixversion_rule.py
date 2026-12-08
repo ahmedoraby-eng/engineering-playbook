@@ -161,7 +161,7 @@ def test_ready_for_a_subtask_uses_its_parents_version():
 
 def test_the_scope_file_is_valid_and_matches_the_rule():
     scope = load_scope()
-    assert scope["projects"] == ["DFP", "ELB"]
+    assert scope["projects"] == ["DFP", "ELB", "MOFA"]
     assert scope["issue_types"] == ["Story", "Task", "Bug", "Subtask"]
     assert set(scope["exclude_labels"]) == {"milestone", "project-plan", "ahmed-decision"}
     assert "In Development" in scope["guarded_statuses"] and "Ready for Development" in scope["ready_statuses"]
