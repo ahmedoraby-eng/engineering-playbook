@@ -93,7 +93,7 @@ def test_cli_jira_md_for_mofa_needs_out_and_ignores_basita_ops_dir(tmp_path, mon
 
 
 def test_cli_jira_md_for_mofa_with_out_writes_there(tmp_path, capsys):
-    out = tmp_path / "mazeed"
+    out = tmp_path / "project"
     out.mkdir()
     assert _cli(["malek", "jira-md", "MOFA-7", "--out", str(out)], FakeTransport(*_responses([]))) == 0
     assert capsys.readouterr().out.strip() == str(out / "work" / "jira" / "MOFA-7.md")

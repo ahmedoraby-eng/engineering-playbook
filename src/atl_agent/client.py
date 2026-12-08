@@ -372,9 +372,9 @@ def is_mofa(issue: str) -> bool:
 
 def snapshot_comment(issue: str) -> str:
     """The one comment that tells agents where the issue's snapshot is (ADR-B001 decision 5). A MOFA issue's names no
-    basita-ops path and no GitHub link: its copy lives in the Mazeed folder."""
+    basita-ops path and no GitHub link: its copy lives in the project folder given with --out."""
     if is_mofa(issue):
-        return f"ملف التيكت للـ agents: {snapshot_marker(issue)} في فولدر Mazeed (يتحدث تلقائياً؛ Jira هو المرجع)"
+        return f"ملف التيكت للـ agents: {snapshot_marker(issue)} في فولدر المشروع (يتحدث تلقائياً؛ Jira هو المرجع)"
     return (
         f"ملف التيكت للـ agents: basita-ops/{snapshot_marker(issue)} (يتحدث تلقائياً؛ Jira هو المرجع) "
         f"https://github.com/basitasolutions/basita-ops/blob/main/{snapshot_marker(issue)}"
@@ -421,7 +421,10 @@ def refuse_basita_ops(folder: Path, run: Callable = subprocess.run) -> None:
         try:
             result = run(
                 ["git", "-C", str(place), "remote", "get-url", "origin"],
-                capture_output=True, text=True, timeout=30, env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                env=env,
             )
         except OSError:
             return
@@ -590,7 +593,7 @@ ENGINEER_ACCOUNTS = (
     "712020:dd45049f-7336-4c37-9f99-e8665102ed92",  # Haya
 )
 LAST_ENGINEER = "last engineer"
-# MOFA (Mazeed / MoFA eMinistry, Ahmed 08/12/2026): internal Jira mirror of a client engagement; same scope as SLM.
+# MOFA (Ahmed, 08/12/2026): an internal project mirrored in Jira; same scope as SLM.
 # SLM (Smart Library, Ahmed 24/11/2026): a separate personal engagement. It is only here so agents can create and edit
 # issues; it is not in the Fix Version scope, the pickup queue or the DFP flow.
 CREATE_PROJECTS = ("BASITA", "DFP", "ELB", "SLM", "MOFA")
