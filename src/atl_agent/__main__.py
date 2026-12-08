@@ -211,9 +211,7 @@ def main(argv: list[str] | None = None, token_source=keychain_token, transport=N
         default="",
         help="jira-md, jira-get: the folder that holds work/jira/ (default BASITA_OPS_DIR, else ~/Code/basita-ops)",
     )
-    parser.add_argument(
-        "--json", action="store_true", help="jira-get, jira-scope: print it as JSON, and write nothing"
-    )
+    parser.add_argument("--json", action="store_true", help="jira-get, jira-scope: print it as JSON, and write nothing")
     parser.add_argument(
         "--review-out",
         default="",
