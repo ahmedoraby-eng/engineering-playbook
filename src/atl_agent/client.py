@@ -25,6 +25,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import quote
 
+from . import fixversion as fv
+from . import scope as sc
 from . import snapshot as snap
 
 if TYPE_CHECKING:  # the CLI also runs on macOS's system Python 3.9
@@ -652,6 +654,9 @@ FLOW = {
         "to": "Ready for Development",
         "assign": LAST_ENGINEER,
     },
+    # Fix Version rule (decision 21, Ahmed 24/11/2026): an issue in Ready for Development with no unreleased Fix Version
+    # goes back to Refinement, assigned to Adam. Used by the hourly backstop's applier, not by hand.
+    "unready": {"agents": ("adam",), "from": "Ready for Development", "to": "Refinement", "assign": ADAM_ACCOUNT},
     # BASITA-151 (plan 4.3, T3): the architect approves a reviewed PR's issue into testing. Off until Ahmed switches it
     # on (FLOW_APPROVE), and D6 decides who owns this step before that; Yousef is the plan's candidate.
     "approve": {
@@ -666,6 +671,8 @@ FLOW = {
 # open PR that mentions the issue; approve always does, and needs at least one such PR. A PR whose review isn't required
 # is green, so submit works as before for it, and an issue with no open PR (work that isn't code) submits as before.
 REVIEW_GUARDED = ("submit", "approve")
+# BASITA-245 (G2): who sends work back, and how. fail and reject are FLOW rows; changes is the architect's review.
+SEND_BACK_AGENTS = {"fail": FLOW["fail"]["agents"], "reject": FLOW["reject"]["agents"], "changes": ("yousef",)}
 # The switches, in basita-ops jira-agents.conf; missing means off. The file is read, never run: only NAME="value" or
 # NAME=value lines count, and the last one wins. ATL_AGENTS_CONF points to another file (tests).
 FLOW_SWITCHES = ("FLOW_REVIEW_GUARD", "FLOW_APPROVE")
@@ -1602,7 +1609,9 @@ class AtlClient:
         jira-done for work with no open PR (BASITA-178). Refuses an issue that is not in
         a To Do status or was already picked, so a second pickup can't happen.
         Needs read:jira-work and write:jira-work."""
-        data = self._call("GET", "jira", f"/rest/api/3/issue/{issue}?fields=status,labels,assignee")
+        data = self._call(
+            "GET", "jira", f"/rest/api/3/issue/{issue}?fields=status,labels,assignee,issuetype,fixVersions,parent"
+        )
         fields = data["fields"]
         status = fields["status"]["name"]
         unassigned = "assignee" in fields and not fields["assignee"]
@@ -1617,6 +1626,7 @@ class AtlClient:
             raise AtlError(f"{issue}: in {lane} Salma pulls only from 'Ready for Testing', not '{status}'")
         if not in_testing_queue and fields["status"]["statusCategory"]["key"] != "new":
             raise AtlError(f"{issue}: status is '{status}', an agent only starts issues in To Do")
+        self._require_fix_version(issue, fields)
         moves = self._call("GET", "jira", f"/rest/api/3/issue/{issue}/transitions").get("transitions", [])
         if in_testing_queue:
             chosen = next((t for t in moves if t["to"]["name"].lower() == "in testing"), None)
@@ -1645,6 +1655,30 @@ class AtlClient:
             except AtlError as e:
                 raise AtlError(f"{issue}: moved to '{moved_to}' and labelled, but assigning it failed: {e}") from e
         return moved_to
+
+    def _fix_version_owner(self, issue: str, fields: dict) -> str:
+        """The Fix Version rule (Ahmed, 24/11/2026, decision 21; scope: config/fix-version-scope.json). Returns "" when
+        the issue is out of scope or has an unreleased Fix Version, else who lacks one: the issue itself, or "its parent
+        KEY" for a Subtask, which uses its parent's version. Reads the parent only for a Subtask."""
+        issuetype = fields.get("issuetype") or {}
+        if not fv.in_scope(issue, issuetype.get("name", ""), fields.get("labels") or []):
+            return ""
+        parent = (fields.get("parent") or {}).get("key") if issuetype.get("name") == "Subtask" else ""
+        if parent:
+            data = self._call("GET", "jira", f"/rest/api/3/issue/{parent}?fields=fixVersions")
+            return "" if fv.has_unreleased(data["fields"].get("fixVersions")) else f"its parent {parent}"
+        return "" if fv.has_unreleased(fields.get("fixVersions")) else issue
+
+    def _require_fix_version(self, issue: str, fields: dict) -> None:
+        """jira-start: no development issue goes to In Development without an unreleased Fix Version. Refuses before
+        anything is written."""
+        owner = self._fix_version_owner(issue, fields)
+        if owner:
+            raise AtlError(
+                f"{issue}: {owner} has no unreleased Fix Version, and no development issue goes to In Development "
+                "without one (Ahmed, 24/11/2026). It stays where it is. Say so in a comment with an @ to Adam, who "
+                "sets the version; then start it again."
+            )
 
     def _done_owner(self) -> tuple[str, str]:
         """For jira-done: the account the issue must be assigned to, and the agent label it must carry ("" for none).
@@ -1872,9 +1906,13 @@ class AtlClient:
 
         Refuses an Epic (never worked as a ticket) and any issue that is not in Refinement, and only ever
         takes a transition that lands on one of READY_STATUSES. In DFP it also names who gets the issue and needs
-        an unreleased Fix Version, because pickup starts no one without them (Ahmed, 01/11/2026). It assigns before it
-        moves, so running it again after a failure finishes the step. Needs read:jira-work and write:jira-work."""
-        data = self._call("GET", "jira", f"/rest/api/3/issue/{issue}?fields=status,issuetype,fixVersions")
+        an unreleased Fix Version, because pickup starts no one without them (Ahmed, 01/11/2026). In DFP it also needs
+        numbered acceptance criteria in the description (BASITA-245 B1, the Definition of Ready made deterministic): G2
+        refuses every send-back on an issue without them. It assigns before it moves, so running it again after a
+        failure finishes the step. Needs read:jira-work and write:jira-work."""
+        data = self._call(
+            "GET", "jira", f"/rest/api/3/issue/{issue}?fields=status,issuetype,fixVersions,description,labels,parent"
+        )
         fields = data["fields"]
         if fields["issuetype"]["name"] == "Epic":
             raise AtlError(f"{issue}: an Epic is never worked as a ticket")
@@ -1887,11 +1925,19 @@ class AtlClient:
                 raise AtlError(f"{issue}: name who gets it, with --assignee, or it waits on {self.display}")
             if assignee.lower() in READY_NOT_FOR:
                 raise AtlError(f"{issue}: pickup never starts {assignee.capitalize()} on Ready for Development")
-            if not [v for v in fields.get("fixVersions") or [] if not v.get("released")]:
+            owner = self._fix_version_owner(issue, fields)
+            if owner:
                 raise AtlError(
-                    f"{issue}: no unreleased Fix Version, so no one would ever be started on it. It stays in "
-                    "Refinement. Say so in a comment with @ to whoever owns the release: they set the version and "
-                    f"assign it to {self.display} again."
+                    f"{issue}: {owner} has no unreleased Fix Version, and the Fix Version is set in Refinement "
+                    "(Ahmed, 24/11/2026, decision 21), so it can't leave it. It stays in Refinement. Say so in a "
+                    "comment with @ to whoever owns the release: they set the version (on the parent for a Subtask) "
+                    f"and assign it to {self.display} again."
+                )
+            if not sc.parse_acs(_adf_text(fields.get("description"))):
+                raise AtlError(
+                    f"{issue}: no numbered acceptance criteria in its description (a line that starts «AC1 …», "
+                    "«- AC1 …» or «1. AC1 …»), so it is not ready: without them nothing can be sent back on it "
+                    "(BASITA-245). Number them in the description, then run jira-ready again."
                 )
         if assignee:
             account = self._assignee_account(assignee)
@@ -1988,6 +2034,90 @@ class AtlClient:
         self._call("PUT", "jira", f"/rest/api/3/issue/{issue}/assignee", {"accountId": assignee})
         self._call("POST", "jira", f"/rest/api/3/issue/{issue}/transitions", {"transition": {"id": chosen["id"]}})
         return chosen["to"]["name"]
+
+    def issue_scope(self, issue: str) -> dict:
+        """G1 (BASITA-245): the issue's numbered ACs, open and closed linked issues, parent and open sub-tasks, from
+        Jira's own fields (status categories, not names). Only one GET. Needs read:jira-work."""
+        if not ISSUE_KEY.match(issue):
+            raise AtlError(f"'{issue}' is not an issue key")
+        fields = "status,description,issuelinks,parent,subtasks"
+        data = self._call("GET", "jira", f"/rest/api/3/issue/{issue}?fields={fields}")["fields"]
+        return sc.scope_from_fields(issue, data, _adf_text(data.get("description")))
+
+    def send_back(
+        self,
+        issue: str,
+        action: str,
+        findings: list[dict],
+        why: str = "",
+        prs: Callable[[str], list[dict]] = github_prs,
+        review: Callable[[str, int], dict] = arch_review_state,
+        settings: dict | None = None,
+    ) -> dict:
+        """G2 (BASITA-245): Salma's fail, Adam's reject and the architect's changes take findings, not free text.
+        Every finding must cite one of this issue's ACs or name an open linked issue; otherwise nothing is written.
+        Out-of-scope findings are posted on their own tickets. Only in-scope findings move the issue back (fail,
+        reject) and reach its developer; with none, the issue stays where it is. `changes` moves nothing: it posts
+        the in-scope findings on the issue and returns the PR review text (posted on GitHub when writes resume)."""
+        agents = SEND_BACK_AGENTS.get(action)
+        if agents is None:
+            raise AtlError(f"unknown send-back '{action}' (known: {', '.join(SEND_BACK_AGENTS)})")
+        if self.agent not in agents:
+            raise AtlError(f"{action} is for {' or '.join(a.capitalize() for a in agents)}, not {self.display}")
+        scope = self.issue_scope(issue)
+        try:
+            inside, outside = sc.check_findings(scope, findings, self.agent)
+        except sc.ScopeError as error:
+            raise AtlError(f"{issue}: {error}") from error
+        label = {"fail": "Test failed", "reject": "Not accepted", "changes": "Changes needed"}[action]
+        status = None
+        if inside and action in FLOW:
+            status = self.jira_flow(issue, action, prs, review, settings)  # its checks come before its writes
+        signed = f"\n\n— {self.signature}"
+        for f in outside:
+            where = f" ({f['file']})" if f.get("file") else ""
+            self.jira_comment(
+                f["out_of_scope"],
+                f"Out-of-scope finding from {self.display}'s {action} on {issue}{where}: {f['what']}\n"
+                f"It belongs to this ticket, not to {issue}'s branch; it was not sent to {issue}'s developer "
+                f"(BASITA-245 scope gate).{signed}",
+            )
+        moved = f"{action}: moved to {status}. " if status else ""
+        lines = [f"{moved}{label}, each against {issue}'s acceptance criteria:", *map(sc.finding_line, inside)]
+        if not inside:
+            lines = [
+                f"{label}: no finding is within {issue}'s acceptance criteria, so nothing goes back to its "
+                f"developer and {issue} stays where it is."
+            ]
+        if why.strip():
+            lines += ["", why.strip()]
+        if outside:
+            lines += [
+                "",
+                "Out of scope, posted on their own tickets: "
+                + ", ".join(dict.fromkeys(f["out_of_scope"] for f in outside))
+                + ".",
+            ]
+        self.jira_comment(issue, "\n".join(lines) + signed)
+        review_text = ""
+        if action == "changes" and inside:
+            review_text = sc.mark_review(
+                issue,
+                "\n".join(
+                    [f"Changes needed, each against {issue}'s acceptance criteria:", *map(sc.finding_line, inside)]
+                    + (
+                        [
+                            "Out of scope (their own tickets, not for this PR): "
+                            + ", ".join(dict.fromkeys(f["out_of_scope"] for f in outside))
+                            + "."
+                        ]
+                        if outside
+                        else []
+                    )
+                ),
+            )
+            sc.record_issued(issue, review_text, datetime.datetime.now(_UTC).strftime("%Y-%m-%dT%H:%M:%SZ"))
+        return {"status": status, "in_scope": inside, "out_of_scope": outside, "review_text": review_text}
 
     def jira_dismiss(self, issue: str, reason: str) -> str:
         """Closing (4.3 item 12): Salma closes a bug In Testing -> Closed with one of CLOSE_REASONS (the CLI posts it
