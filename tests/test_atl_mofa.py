@@ -34,12 +34,18 @@ def test_jira_flow_still_refuses_other_projects():
         client(FakeTransport(), "malek").jira_flow("BASITA-1", "submit")
 
 
-@pytest.mark.parametrize("call", ["jira_done", "jira_wontdo"])
-def test_jira_done_and_wontdo_leave_mofa_to_the_flow_like_dfp(call):
+def test_jira_wontdo_leaves_mofa_to_the_flow_like_dfp():
     transport = FakeTransport()  # no response: it refuses before any call
     with pytest.raises(AtlError, match="MOFA issues move through jira-flow"):
-        getattr(client(transport, "malek"), call)("MOFA-1", "Delivered.")
+        client(transport, "malek").jira_wontdo("MOFA-1", "Delivered.")
     assert transport.calls == []
+
+
+def test_jira_done_takes_mofa_only_with_the_no_ado_label():
+    """D-13: jira-done closes a MOFA ticket without an ADO mirror (label no-ado); see tests/test_atl_done.py."""
+    from atl_agent.client import DONE_PROJECTS, MOFA_DONE_LABEL
+
+    assert "MOFA" in DONE_PROJECTS and MOFA_DONE_LABEL == "no-ado"
 
 
 def test_dfp_like_is_dfp_and_mofa():
