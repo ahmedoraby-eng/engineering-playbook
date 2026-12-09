@@ -5,7 +5,7 @@ Notable changes to the playbook, newest first. Each entry links to the pull requ
 ## Unreleased
 
 ### Changed (Mazeed delivery plan D-13; Ahmed's standing OK D23a, 09/12/2026)
-- `atl <agent> jira-done` accepts MOFA tickets, only those labelled `no-ado` (no ADO mirror). Any other MOFA ticket is refused before a write: closing a mirrored ticket stays Ahmed's. All other jira-done rules apply (own issue, In Progress category, no `needs-ahmed`, no open PR, signed comment first). MOFA still moves through jira-flow; DFP is unchanged.
+- `atl <agent> jira-done` accepts MOFA tickets, only those labelled `no-ado` (no ADO mirror). Any other MOFA ticket is refused before a write: closing a mirrored ticket stays Ahmed's. Even with `no-ado`, a ticket with an `ado-mirror` or any `ado-*` label, or a summary starting `[ADO-<n>]`, is refused (a label alone is not proof). All other jira-done rules apply (own issue, In Progress category, no `needs-ahmed`, no open PR, signed comment first). MOFA still moves through jira-flow; DFP is unchanged.
 
 ### Changed (SLM-11, light Jira automation for SLM; Ahmed, 25/11/2026)
 - Jira close on merge now covers SLM (Smart Library): a merged PR in `ahmedoraby-eng/smart-library-management-system` whose description says `Closes SLM-<n>` moves the issue to `Released` (its only Done status) from any status and comments the PR links. SLM is not guarded and has no deploy check (it deploys by hand). `Refs SLM-<n>` moves nothing, since SLM has no To Do or In Progress status.

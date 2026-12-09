@@ -30,12 +30,13 @@ class FakeTransport:
         return self.responses.pop(0)
 
 
-def issue(status="In Progress", category="indeterminate", account=MALEK, labels=(), kind="Task"):
+def issue(status="In Progress", category="indeterminate", account=MALEK, labels=(), kind="Task", summary="A ticket"):
     fields = {
         "status": {"name": status, "statusCategory": {"key": category}},
         "assignee": {"accountId": account, "displayName": "Someone"} if account else None,
         "labels": list(labels),
         "issuetype": {"name": kind},
+        "summary": summary,
     }
     return (200, json.dumps({"fields": fields}))
 
@@ -464,3 +465,30 @@ def test_mofa_still_honours_needs_ahmed_and_ownership_and_open_prs():
 
 def test_dfp_is_still_refused_even_though_mofa_is_not():
     refused(FakeTransport(), "DFP issues move through jira-flow", key="DFP-4")
+
+
+@pytest.mark.parametrize(
+    "labels, summary, message",
+    [
+        (("no-ado", "ado-mirror"), "Plain", "label 'ado-mirror'"),
+        (("no-ado", "Ado-Mirror"), "Plain", "label 'ado-mirror'"),
+        (("no-ado", "ado-story"), "Plain", "label 'ado-story'"),
+        (("no-ado", "ado-epic-12"), "Plain", "label 'ado-epic-12'"),
+        (("no-ado",), "[ADO-12] x", "summary starting"),
+        (("no-ado",), "  [ado-1455] Title", "summary starting"),
+    ],
+)
+def test_mofa_no_ado_label_is_not_proof_when_the_ticket_shows_an_ado_mirror(labels, summary, message):
+    transport = FakeTransport(issue("In Development", account=ADAM, labels=labels, summary=summary))
+    refused(transport, message, agent="adam", key="MOFA-86")
+
+
+def test_mofa_summary_that_only_mentions_ado_later_is_fine():
+    transport = FakeTransport(
+        issue("In Development", account=ADAM, labels=("no-ado",), summary="Fix the [ADO-12] import note"),
+        MOFA_MINE,
+        TRANSITIONS,
+        COMMENTED,
+        MOVED,
+    )
+    assert client(transport, "adam").jira_done("MOFA-86", "Delivered.", no_prs)[0] == "Done"

@@ -684,9 +684,11 @@ AGENTS_CONF = Path.home() / "Code" / "basita-ops" / "jira-agents.conf"
 # SLM (Smart Library, Ahmed 25/11/2026, SLM-11) too: its only Done-category status is Released (DONE_STATUS).
 DONE_PROJECTS = ("BASITA", "ELB", "SLM", "MOFA")
 # MOFA (Mazeed, delivery plan D-13; Ahmed's standing OK D23a, 09/12/2026): jira-done closes only a MOFA ticket that
-# carries
-# this label, i.e. has no ADO mirror. A ticket mirrored in ADO is Ahmed's to close, so any other MOFA ticket is refused.
+# carries this label. A ticket mirrored in ADO is Ahmed's to close, and any agent can add a label, so the label is not
+# proof alone: a ticket with an `ado-mirror` or any `ado-*` label, or a summary starting `[ADO-<n>]`, is refused even
+# with `no-ado`.
 MOFA_DONE_LABEL = "no-ado"
+MOFA_ADO_SUMMARY = re.compile(r"^\s*\[ADO-\d+\]", re.IGNORECASE)
 # Project -> the Done-category status jira-done and a `Closes` merge move an issue to. Others take "Done", or the first.
 DONE_STATUS = {"SLM": "Released"}
 # jira-wontdo stays with BASITA and ELB: SLM's only Done status is Released, which would read as delivered.
@@ -1768,20 +1770,29 @@ class AtlClient:
         if not why:
             raise AtlError("say what was delivered, with --why")
         account, agent_label = self._done_owner()
-        fields = self._call("GET", "jira", f"/rest/api/3/issue/{issue}?fields=status,assignee,labels,issuetype")[
-            "fields"
-        ]
+        fields = self._call(
+            "GET", "jira", f"/rest/api/3/issue/{issue}?fields=status,assignee,labels,issuetype,summary"
+        )["fields"]
         if (fields.get("issuetype") or {}).get("name") == "Epic":
             raise AtlError(f"{issue}: an Epic is never worked as a ticket, jira-done does not close it")
         labels = self._require_own(issue, fields, account, agent_label, "jira-done")
         held = [label for label in labels if label.lower() in WAITS_FOR_AHMED]
         if held:
             raise AtlError(f"{issue}: labelled '{held[0]}', it waits for Ahmed; jira-done leaves it as it is")
-        if project == "MOFA" and MOFA_DONE_LABEL not in [label.lower() for label in labels]:
-            raise AtlError(
-                f"{issue}: no '{MOFA_DONE_LABEL}' label, so it may have an ADO mirror: "
-                "closing it is Ahmed's, jira-done leaves it"
-            )
+        if project == "MOFA":
+            lowered = [label.lower() for label in labels]
+            if MOFA_DONE_LABEL not in lowered:
+                raise AtlError(
+                    f"{issue}: no '{MOFA_DONE_LABEL}' label, so it may have an ADO mirror: "
+                    "closing it is Ahmed's, jira-done leaves it"
+                )
+            mirrored = [label for label in lowered if label.startswith("ado-")]
+            if mirrored or MOFA_ADO_SUMMARY.match(fields.get("summary") or ""):
+                why_ado = f"label '{mirrored[0]}'" if mirrored else "a summary starting [ADO-<n>]"
+                raise AtlError(
+                    f"{issue}: it has {why_ado}, so it has an ADO mirror even with '{MOFA_DONE_LABEL}': "
+                    "closing it is Ahmed's, jira-done leaves it"
+                )
         status = fields["status"]
         if status["statusCategory"]["key"] == "done":
             raise AtlError(f"{issue}: already {status['name']}")
