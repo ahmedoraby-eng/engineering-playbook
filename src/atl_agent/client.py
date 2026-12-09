@@ -1747,9 +1747,8 @@ class AtlClient:
     def jira_done(self, issue: str, why: str, prs: Callable[[str], list[dict]] = github_prs) -> tuple[str, list[dict]]:
         """A lead's own issue from In Progress to Done, for work with no open PR (BASITA-178; Ahmed, 03/11/2026).
 
-        Refuses: a project other than BASITA, ELB, SLM or MOFA (DFP keeps jira-flow and the merge); a MOFA ticket without
-        the
-        `no-ado` label (it may have an ADO mirror: Ahmed closes it); an Epic; an issue not
+        Refuses: a project other than BASITA, ELB, SLM or MOFA (DFP keeps jira-flow and the merge); a MOFA
+        ticket without the `no-ado` label (it may have an ADO mirror: Ahmed closes it); an Epic; an issue not
         assigned to this agent (Maya's: assigned to Sherif, with the label agent-maya, run with --via sherif); a
         status outside the In Progress category; an issue held for Ahmed (needs-ahmed); any open PR that mentions it,
         since PR work closes through `Closes` on merge; and PRs it can't read (fail closed). An issue with no PR, or
