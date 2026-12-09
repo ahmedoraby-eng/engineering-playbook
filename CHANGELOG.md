@@ -4,6 +4,9 @@ Notable changes to the playbook, newest first. Each entry links to the pull requ
 
 ## Unreleased
 
+### Fixed (MOFA jira-done, lineage labels; follows D-13)
+- `jira-done` on MOFA no longer treats the lineage labels `ado-theme-<n>` and `ado-epic-<n>` as an ADO mirror: they only name the mirrored parent Theme/Epic of a `no-ado` ticket (MOFA-86 and MOFA-91 carry them). Any other `ado-*` label (`ado-mirror`, `ado-story`, `ado-task`, `ado-feature`, `ado-<n>`, bare `ado-epic`) or a `[ADO-<n>]` summary still refuses, as before.
+
 ### Changed (Mazeed delivery plan D-13; Ahmed's standing OK D23a, 09/12/2026)
 - `atl <agent> jira-done` accepts MOFA tickets, only those labelled `no-ado` (no ADO mirror). Any other MOFA ticket is refused before a write: closing a mirrored ticket stays Ahmed's. Even with `no-ado`, a ticket with an `ado-mirror` or any `ado-*` label, or a summary starting `[ADO-<n>]`, is refused (a label alone is not proof). All other jira-done rules apply (own issue, In Progress category, no `needs-ahmed`, no open PR, signed comment first). MOFA still moves through jira-flow; DFP is unchanged.
 
