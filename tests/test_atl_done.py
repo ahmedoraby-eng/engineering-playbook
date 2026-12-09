@@ -152,7 +152,7 @@ def refused(transport, message, agent="malek", via="", key="BASITA-7", source=no
     "key, message",
     [
         ("DFP-4", "DFP issues move through jira-flow"),
-        ("OTHER-1", "BASITA, ELB, SLM issues only"),
+        ("OTHER-1", "BASITA, ELB, SLM, MOFA issues only"),
         ("basita-1", "not an"),
     ],
 )
@@ -430,3 +430,37 @@ def test_slm_without_a_released_transition_writes_nothing():
 
 def test_slm_repo_is_read_for_prs():
     assert "ahmedoraby-eng/smart-library-management-system" in PR_REPOS
+
+
+# ---------- MOFA (Mazeed delivery plan D-13; Ahmed's standing OK D23a): only a ticket with no ADO mirror ----------
+
+MOFA_MINE = (200, json.dumps({"issues": [{"key": "MOFA-86"}]}))
+ADAM = JIRA_ACCOUNTS["adam"]
+
+
+def test_mofa_ticket_labelled_no_ado_closes():
+    transport = FakeTransport(
+        issue("In Development", account=ADAM, labels=("no-ado",)), MOFA_MINE, TRANSITIONS, COMMENTED, MOVED
+    )
+    assert client(transport, "adam").jira_done("MOFA-86", "Delivered, ancestor of GB c21b766.", no_prs)[0] == "Done"
+    assert transport.calls[-1][3] == {"transition": {"id": "31"}}
+    assert "— Adam (Basita AI)" in comment_text(transport.calls[3])
+
+
+@pytest.mark.parametrize("labels", [(), ("backend",), ("ado-mirror",)])
+def test_mofa_ticket_without_no_ado_is_refused_before_any_write(labels):
+    transport = FakeTransport(issue("In Development", account=ADAM, labels=labels))
+    refused(transport, "no 'no-ado' label.*Ahmed's", agent="adam", key="MOFA-86")
+
+
+def test_mofa_still_honours_needs_ahmed_and_ownership_and_open_prs():
+    held = FakeTransport(issue("In Development", account=ADAM, labels=("no-ado", "needs-ahmed")))
+    refused(held, "waits for Ahmed", agent="adam", key="MOFA-86")
+    others = FakeTransport(issue("In Development", account=MALEK, labels=("no-ado",)))
+    refused(others, "assigned to", agent="adam", key="MOFA-86")
+    pr_open = FakeTransport(issue("In Development", account=ADAM, labels=("no-ado",)), MOFA_MINE)
+    refused(pr_open, "an open PR mentions it", agent="adam", key="MOFA-86", source=prs("OPEN"))
+
+
+def test_dfp_is_still_refused_even_though_mofa_is_not():
+    refused(FakeTransport(), "DFP issues move through jira-flow", key="DFP-4")
