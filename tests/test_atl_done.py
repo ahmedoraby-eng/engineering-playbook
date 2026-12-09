@@ -473,7 +473,11 @@ def test_dfp_is_still_refused_even_though_mofa_is_not():
         (("no-ado", "ado-mirror"), "Plain", "label 'ado-mirror'"),
         (("no-ado", "Ado-Mirror"), "Plain", "label 'ado-mirror'"),
         (("no-ado", "ado-story"), "Plain", "label 'ado-story'"),
-        (("no-ado", "ado-epic-12"), "Plain", "label 'ado-epic-12'"),
+        (("no-ado", "ado-epic"), "Plain", "label 'ado-epic'"),
+        (("no-ado", "ado-12"), "Plain", "label 'ado-12'"),
+        (("no-ado", "ado-epic-1442", "ado-theme-1441", "ado-mirror"), "Plain", "label 'ado-mirror'"),
+        (("no-ado", "ado-theme-1441", "ado-story"), "Plain", "label 'ado-story'"),
+        (("no-ado", "ado-epic-12x"), "Plain", "label 'ado-epic-12x'"),
         (("no-ado",), "[ADO-12] x", "summary starting"),
         (("no-ado",), "  [ado-1455] Title", "summary starting"),
     ],
@@ -481,6 +485,23 @@ def test_dfp_is_still_refused_even_though_mofa_is_not():
 def test_mofa_no_ado_label_is_not_proof_when_the_ticket_shows_an_ado_mirror(labels, summary, message):
     transport = FakeTransport(issue("In Development", account=ADAM, labels=labels, summary=summary))
     refused(transport, message, agent="adam", key="MOFA-86")
+
+
+@pytest.mark.parametrize(
+    "labels",
+    [
+        ("no-ado", "ado-epic-1442", "ado-theme-1441"),
+        ("no-ado", "Ado-Theme-1441"),
+        ("agent-picked", "no-ado", "ado-epic-7"),
+    ],
+)
+def test_mofa_lineage_labels_only_do_not_count_as_a_mirror(labels):
+    # Real MOFA scheme: a mirrored ticket carries ado-mirror + ado-story|task|feature; ado-theme-<n> / ado-epic-<n> only
+    # name the mirrored parent of a ticket that has no mirror of its own (MOFA-86, MOFA-91).
+    transport = FakeTransport(
+        issue("In Development", account=ADAM, labels=labels), MOFA_MINE, TRANSITIONS, COMMENTED, MOVED
+    )
+    assert client(transport, "adam").jira_done("MOFA-86", "Delivered.", no_prs)[0] == "Done"
 
 
 def test_mofa_summary_that_only_mentions_ado_later_is_fine():

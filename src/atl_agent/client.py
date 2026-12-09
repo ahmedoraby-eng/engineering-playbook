@@ -685,9 +685,11 @@ AGENTS_CONF = Path.home() / "Code" / "basita-ops" / "jira-agents.conf"
 DONE_PROJECTS = ("BASITA", "ELB", "SLM", "MOFA")
 # MOFA (Mazeed, delivery plan D-13; Ahmed's standing OK D23a, 09/12/2026): jira-done closes only a MOFA ticket that
 # carries this label. A ticket mirrored in ADO is Ahmed's to close, and any agent can add a label, so the label is not
-# proof alone: a ticket with an `ado-mirror` or any `ado-*` label, or a summary starting `[ADO-<n>]`, is refused even
-# with `no-ado`.
+# proof alone: a ticket with an `ado-mirror` or any other `ado-*` label, or a summary starting `[ADO-<n>]`, is refused
+# even with `no-ado`. The one exception is lineage: `ado-theme-<n>` and `ado-epic-<n>` only name the mirrored parent
+# Theme/Epic a no-ado ticket sits under (a mirrored ticket carries `ado-mirror` plus `ado-story|task|feature`).
 MOFA_DONE_LABEL = "no-ado"
+MOFA_ADO_LINEAGE = re.compile(r"^ado-(theme|epic)-\d+$")
 MOFA_ADO_SUMMARY = re.compile(r"^\s*\[ADO-\d+\]", re.IGNORECASE)
 # Project -> the Done-category status jira-done and a `Closes` merge move an issue to. Others take "Done", or the first.
 DONE_STATUS = {"SLM": "Released"}
@@ -1786,7 +1788,7 @@ class AtlClient:
                     f"{issue}: no '{MOFA_DONE_LABEL}' label, so it may have an ADO mirror: "
                     "closing it is Ahmed's, jira-done leaves it"
                 )
-            mirrored = [label for label in lowered if label.startswith("ado-")]
+            mirrored = [label for label in lowered if label.startswith("ado-") and not MOFA_ADO_LINEAGE.match(label)]
             if mirrored or MOFA_ADO_SUMMARY.match(fields.get("summary") or ""):
                 why_ado = f"label '{mirrored[0]}'" if mirrored else "a summary starting [ADO-<n>]"
                 raise AtlError(
