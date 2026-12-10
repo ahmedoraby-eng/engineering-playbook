@@ -187,8 +187,13 @@ def test_the_seven_apps_are_listed_with_the_ids_of_s2():
         assert agents[name]["installations"]["ahmedoraby-eng"]["repos"] == slm, name
     for name in ("sherif", "adam", "nora"):
         assert agents[name]["installations"]["ahmedoraby-eng"]["repos"] == ["engineering-playbook"], name
-    for name in ("sherif", "adam", "nora", "yousef-docs", "sync"):
+    for name in ("sherif", "sync"):
         assert agents[name]["installations"]["basitasolutions"]["repos"] == ["basita-ops"], name
+    for name in ("adam", "nora", "yousef-docs"):
+        assert agents[name]["installations"]["basitasolutions"]["repos"] == [
+            "basita-ops",
+            "elbayoumy-farm-nutrition-platform",
+        ], name
     for name, prefix in PREFIXED.items():
         assert agents[name]["branch_prefix"] == prefix
     assert "branch_prefix" not in agents["sync"] and "branch_prefix" not in agents["reader"]
