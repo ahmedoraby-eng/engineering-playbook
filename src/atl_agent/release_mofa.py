@@ -8,8 +8,12 @@ ADO id (`AB#1232`; the issue's summary starts `[ADO-1232]`) is contained in `ori
 
 For each issue, in the clones of every repository:
   - the commits in `origin/main` that name it are the evidence; none at all means nothing shipped, so it is left;
-  - a commit that names it and sits only on another `origin/*` branch (not patch-equivalent to a commit in main, so a
-    squash merge doesn't count) means a batch is still open: left, naming the branch;
+  - a commit that names it and sits only on another `origin/*` branch, or only on the clone's LOCAL main (unpushed
+    work), and is not patch-equivalent to a commit in origin/main (so a squash merge doesn't count), means a batch is
+    still open: left. A reshaped commit whose change reached ADO under another sha is listed in `--superseded`
+    (`<local sha> <ADO sha>` per line, each ADO sha checked to be in origin/main), never dropped by loosening the check;
+  - one ADO story is often several MOFA issues (commits carry only AB#): an issue whose AB# is shared is released only
+    when every issue that mirrors it is in Ready for Release or Released;
   - otherwise it moves to Released, with a comment naming the repositories and commits.
 A `no-ado` issue with no ADO id (Basita-only work such as documentation, not shipped through ADO) with no commit at all
 is released like DFP's «no PR» case. It never moves an issue from another status, never an Epic, never an issue with the
@@ -20,7 +24,8 @@ fetch or a read failed: the clones are then not trustworthy, so nothing at all i
         [--repos composer,frontend,mofa-governance-body-service] [--no-fetch] [--log FILE]
 
 Run hourly by basita-ops jira-attention.sh, behind AUTO_RELEASE_MOFA in jira-agents.conf. The output and the log name
-issue keys and counts only, never a ticket summary: MOFA ticket text stays out of basita-ops (Ahmed, 08/12/2026).
+issue keys, repo folder names and counts only, never a ticket summary, a branch name or git's own
+error text: MOFA ticket text stays out of basita-ops (Ahmed, 08/12/2026).
 """
 
 from __future__ import annotations
@@ -41,6 +46,9 @@ PROJECT = "MOFA"
 FROM, TO = "Ready for Release", "Released"
 JQL = f'project = {PROJECT} AND status = "{FROM}" AND issuetype != Epic'
 ISSUE_LIMIT = 200
+ALL_JQL = f"project = {PROJECT} AND issuetype != Epic"
+ALL_LIMIT = 1000
+OK_STATUSES = (FROM.lower(), TO.lower())
 NO_ADO_LABEL = "no-ado"
 DEFAULT_CLONES = "~/Code/mazeed/mofa"
 DEFAULT_REPOS = ("composer", "frontend", "mofa-governance-body-service")
@@ -77,7 +85,11 @@ class MofaGit:
     """The local clones, read once per run: `git fetch`, then the messages of `origin/main` and of the commits that sit
     only on other `origin/*` branches. Any git failure raises AtlError, so a partial read never releases anything."""
 
-    def __init__(self, base: str, repos: tuple, fetch: bool = True, run: Callable = subprocess.run):
+    def __init__(
+        self, base: str, repos: tuple, fetch: bool = True, run: Callable = subprocess.run, superseded: str = ""
+    ):
+        self.superseded_file = superseded
+        self.superseded: dict[str, str] = {}
         self.base = Path(base).expanduser()
         self.repos = tuple(repos)
         self.fetch = fetch
@@ -93,9 +105,10 @@ class MofaGit:
                 ["git", "-C", str(self.base / repo), *args], capture_output=True, text=True, env=env, timeout=300
             )
         except (OSError, subprocess.SubprocessError) as error:
-            raise AtlError(f"{repo}: git {args[0]} could not run ({error})") from error
+            raise AtlError(f"{repo}: git {args[0]} could not run") from error
         if done.returncode != 0:
-            raise AtlError(f"{repo}: git {args[0]} failed ({(done.stderr or '').strip()[:200]})")
+            # No stderr or branch names in the message: it is printed into basita-ops (repo folder only).
+            raise AtlError(f"{repo}: git {args[0]} failed")
         return done.stdout
 
     def load(self) -> None:
@@ -109,7 +122,35 @@ class MofaGit:
             self._git(repo, "rev-parse", "--verify", "--quiet", MAIN)
             self._main[repo] = self._records(self._git(repo, "log", MAIN, "--no-merges", f"--format=%H{_FS}%B{_RS}"))
             self._open[repo] = self._open_commits(repo)
+        self._apply_superseded()
         self.loaded = True
+
+    def _apply_superseded(self) -> None:
+        """Drop the pending commits listed as `<local sha> <ADO sha>` in the superseded file: a reshaped commit whose
+        change reached ADO main under another sha (a reviewed list; each ADO sha must really be in origin/main)."""
+        if not self.superseded_file:
+            return
+        try:
+            text = Path(self.superseded_file).expanduser().read_text(encoding="utf-8")
+        except OSError as error:
+            raise AtlError("the superseded list could not be read") from error
+        pairs = []
+        for line in text.splitlines():
+            fields = line.split("#", 1)[0].split()
+            if len(fields) >= 2:
+                pairs.append((fields[0].lower(), fields[1].lower()))
+        main_shas = {repo: {sha for sha, _ in self._main[repo]} for repo in self.repos}
+        for local, ado in pairs:
+            hit = [
+                (repo, sha)
+                for repo in self.repos
+                for _, sha, _ in self._open[repo]
+                if sha.startswith(local) and len(local) >= 7
+            ]
+            for repo, sha in hit:
+                if any(full.startswith(ado) for full in main_shas[repo]) and len(ado) >= 7:
+                    self._open[repo] = [row for row in self._open[repo] if row[1] != sha]
+                    self.superseded[sha] = ado
 
     @staticmethod
     def _records(text: str) -> list[tuple[str, str]]:
@@ -124,8 +165,10 @@ class MofaGit:
         """(branch, sha, message) of each commit on an origin branch other than main whose change is not already in
         main (`--cherry-pick` drops the patch-equivalent ones, so a squashed or rebased merge isn't pending)."""
         refs = self._git(repo, "for-each-ref", "--format=%(refname:short)", "refs/remotes/origin").split()
+        # Our unpushed work lives on the clone's LOCAL main, ahead of origin/main: it is pending too.
+        local = self._git(repo, "for-each-ref", "--format=%(refname:short)", "refs/heads/main").split()
         out = []
-        for ref in refs:
+        for ref in [*refs, *local]:
             if ref in (MAIN, "origin", "origin/HEAD"):
                 continue
             text = self._git(
@@ -144,20 +187,36 @@ class MofaGit:
         """(repo, sha) of the commits in main that name the issue; (repo, branch, sha) of the ones still open."""
         self.load()
         shipped = [(r, sha) for r in self.repos for sha, msg in self._main[r] if names_issue(msg, key, ado)]
-        pending = [(r, b, sha) for r in self.repos for b, sha, msg in self._open[r] if names_issue(msg, key, ado)]
+        seen: set = set()
+        pending = []
+        for r in self.repos:
+            for b, sha, msg in self._open[r]:
+                if (r, sha) not in seen and names_issue(msg, key, ado):
+                    seen.add((r, sha))
+                    pending.append((r, b, sha))
         return shipped, pending
 
 
 def decide(issue: dict, shipped: list, pending: list) -> tuple[str, str]:
     """("release", "") or ("leave", reason)."""
     if pending:
-        repo, branch, _ = pending[0]
-        return "leave", f"{len(pending)} commit(s) not in main yet, first on {branch} ({repo})"
+        repos = ", ".join(sorted({repo for repo, _, _ in pending}))
+        return "leave", f"{len(pending)} commit(s) not in ADO main yet ({repos})"
     if shipped:
         return "release", ""
     if NO_ADO_LABEL in (issue.get("labels") or []) and not ado_id(issue):
         return "release", ""
     return "leave", "no commit in ADO main names it yet" if ado_id(issue) else "no ADO id and no commit names it"
+
+
+def shared_block(ado: str, key: str, group: dict[str, list[dict]]) -> str:
+    """Why an ADO id shared with other MOFA issues keeps this one, or "": every issue that mirrors the same ADO story
+    must be in Ready for Release or Released (one story is often several issues, and commits carry only AB#)."""
+    others = [i for i in group.get(ado, []) if i["key"] != key]
+    waiting = [i["key"] for i in others if (i.get("status") or "").lower() not in OK_STATUSES]
+    if waiting:
+        return f"AB#{ado} is shared with {', '.join(sorted(waiting))}, not yet in {FROM} or {TO}"
+    return ""
 
 
 def comment_text(key: str, ado: str, shipped: list) -> str:
@@ -199,6 +258,14 @@ def release_issues(
         git.load()  # one fetch and read for the run; a failure leaves every issue
     except AtlError as error:
         return [f"{i['key']}: left, the ADO clones could not be read ({error})" for i in issues], [], True
+    group: dict[str, list[dict]] = {}
+    try:
+        everything = client.jira_jql(ALL_JQL, limit=ALL_LIMIT)["issues"] if issues else []
+    except AtlError as error:
+        return [f"{i['key']}: left, the shared ADO ids could not be read ({error})" for i in issues], [], True
+    for other in everything:
+        if ado_id(other):
+            group.setdefault(ado_id(other), []).append(other)
     for issue in issues:
         key = issue["key"]
         if not key.startswith(f"{PROJECT}-"):
@@ -218,6 +285,10 @@ def release_issues(
             lines.append(f"{key}: left, {held}")
             continue
         ado = ado_id(issue)
+        shared = shared_block(ado, key, group) if ado else ""
+        if shared:
+            lines.append(f"{key}: left, {shared}")
+            continue
         shipped, pending = git.evidence(key, ado)
         verdict, reason = decide(issue, shipped, pending)
         if verdict == "leave":
@@ -290,6 +361,9 @@ def main(
     parser.add_argument("--dry-run", action="store_true", help="read only: print what would move, write nothing")
     parser.add_argument("--clones", default=DEFAULT_CLONES, help="folder that holds the ADO clones")
     parser.add_argument("--repos", default=",".join(DEFAULT_REPOS), help="clone folder names, comma-separated")
+    parser.add_argument(
+        "--superseded", default="", help="file of `<local sha> <ADO sha>` lines: reshaped commits already in ADO main"
+    )
     parser.add_argument("--no-fetch", action="store_true", help="skip `git fetch` (tests, or a fetch done just before)")
     parser.add_argument("--log", default="", help="append the moves to this Markdown file")
     parser.add_argument("--versions", required=True, help='the Fix Versions open now, e.g. "MOFA 0.1,MOFA 0.2"')
@@ -310,7 +384,7 @@ def main(
         client = AtlClient(
             agent, default_cloud_id(environ), token, environ.get("BASITA_AGENT_DOMAIN", "basitasolutions.com"), **kwargs
         )
-        reader = git or MofaGit(args.clones, repos, fetch=not args.no_fetch)
+        reader = git or MofaGit(args.clones, repos, fetch=not args.no_fetch, superseded=args.superseded)
         lines, moved, failed = release_issues(client, reader, args.dry_run, versions=versions)
     except AtlError as error:
         print(f"atl-release-mofa: {error}", file=sys.stderr)

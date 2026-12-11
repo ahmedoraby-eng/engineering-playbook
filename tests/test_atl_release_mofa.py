@@ -9,6 +9,7 @@ import pytest
 
 from atl_agent import AtlClient
 from atl_agent.release_mofa import (
+    ALL_JQL,
     JQL,
     LOG_HEADING,
     MofaGit,
@@ -103,6 +104,8 @@ class FakeJira:
             if jql.startswith("key = "):
                 key = jql.split(" = ", 1)[1]
                 return 200, json.dumps({"issues": [self._row(self.issues[key])] if key in self.issues else []})
+            if jql == ALL_JQL:
+                return 200, json.dumps({"issues": [self._row(i) for i in self.issues.values()]})
             assert jql == JQL
             rows = [self._row(i) for i in self.issues.values() if i["status"] == RFR and i["type"] != "Epic"]
             return 200, json.dumps({"issues": rows})
@@ -189,7 +192,7 @@ def test_leaves_when_a_commit_sits_only_on_another_origin_branch(tmp_path):
     ado.commit("frontend", "feat: b (AB#1232)", branch="feature/x")
     jira, lines, _, _ = run(ado, [issue("MOFA-21", 1232)])
     assert jira.moved() == [] and jira.writes() == []
-    assert "not in main yet, first on origin/feature/x (frontend)" in lines[0]
+    assert "1 commit(s) not in ADO main yet (frontend)" in lines[0]
 
 
 def test_squash_merged_branch_leftover_is_not_pending(tmp_path):
@@ -306,3 +309,79 @@ def test_main_dry_run_and_refusals(tmp_path, capsys):
     assert "MOFA-21: would move" in out and jira.writes() == []
     assert main(["--agent", "sherif", "--versions", " , "]) == 2
     assert main(["--agent", "sherif", "--versions", "MOFA 0.2", "--repos", ","]) == 2
+
+
+# ---------- Yousef's review of #86: local main, shared AB#, superseded list, quiet output ----------
+
+
+def local_commit(ado, repo, message):
+    """Unpushed work: a commit on the clone's LOCAL main, ahead of origin/main."""
+    work = ado.base / repo
+    Ado.count += 1
+    (work / f"local{Ado.count}.txt").write_text(message)
+    git(work, "add", "-A")
+    git(work, "commit", "-q", "-m", message)
+    return git(work, "rev-parse", "HEAD").strip()
+
+
+def test_unpushed_commit_on_local_main_keeps_the_issue(tmp_path):
+    ado = Ado(tmp_path)
+    ado.commit("composer", "feat: a (AB#1461)")
+    local_commit(ado, "composer", "feat: b (AB#1461)")  # AB#1461 is partly in ADO main, partly local
+    jira, lines, _, _ = run(ado, [issue("MOFA-21", 1461)])
+    assert jira.writes() == [] and lines == ["MOFA-21: left, 1 commit(s) not in ADO main yet (composer)"]
+
+
+def test_superseded_list_clears_a_reshaped_commit_only_when_its_ado_copy_is_in_main(tmp_path):
+    ado = Ado(tmp_path)
+    ado.commit("composer", "feat: a (AB#1450)")
+    sha = local_commit(ado, "composer", "feat: a reshaped (AB#1450)")
+    other = tmp_path / "other-clone"  # the ADO copy is pushed by someone else, not from our local main
+    subprocess.run(["git", "clone", "-q", str(ado.origin["composer"]), str(other)], check=True, capture_output=True)
+    (other / "ado.txt").write_text("x")
+    git(other, "add", "-A")
+    git(other, "commit", "-q", "-m", "feat: a as it reached ADO (AB#1450)")
+    git(other, "push", "-q", "origin", "main")
+    adosha = git(other, "rev-parse", "HEAD").strip()
+    listing = tmp_path / "superseded.txt"
+    listing.write_text(f"# reviewed\n{sha[:10]} {adosha[:10]}  # batch 1\n")
+    view = MofaGit(str(tmp_path), ("composer", "frontend"), superseded=str(listing))
+    jira = FakeJira([issue("MOFA-21", 1450)])
+    lines, _, _ = release_issues(AtlClient("sherif", CLOUD, TOKEN, transport=jira), view, versions=VERSIONS)
+    assert jira.moved() == ["MOFA-21"], lines
+    assert view.superseded == {sha: adosha[:10]}
+    # an ADO sha that is not in origin/main clears nothing
+    listing.write_text(f"{sha[:10]} 0000000\n")
+    jira2 = FakeJira([issue("MOFA-21", 1450)])
+    view2 = MofaGit(str(tmp_path), ("composer", "frontend"), superseded=str(listing))
+    lines2, _, _ = release_issues(AtlClient("sherif", CLOUD, TOKEN, transport=jira2), view2, versions=VERSIONS)
+    assert jira2.writes() == [] and "not in ADO main yet" in lines2[0]
+
+
+def test_shared_ado_id_waits_for_every_issue_that_mirrors_it(tmp_path):
+    ado = Ado(tmp_path)
+    ado.commit("composer", "feat: a (AB#910)")
+    other = issue("MOFA-110", 910, status="In Development")
+    jira = FakeJira([issue("MOFA-17", 910), other])
+    client = AtlClient("sherif", CLOUD, TOKEN, transport=jira)
+    lines, _, _ = release_issues(client, ado.clone_view(), versions=VERSIONS)
+    assert jira.writes() == []
+    assert lines == [f"MOFA-17: left, AB#910 is shared with MOFA-110, not yet in {RFR} or Released"]
+    jira.issues["MOFA-110"]["status"] = RFR
+    lines, _, _ = release_issues(client, ado.clone_view(), versions=VERSIONS)
+    assert sorted(jira.moved()) == ["MOFA-110", "MOFA-17"], lines
+    jira2 = FakeJira([issue("MOFA-17", 910), issue("MOFA-110", 910, status="Released")])
+    lines2, _, _ = release_issues(
+        AtlClient("sherif", CLOUD, TOKEN, transport=jira2), ado.clone_view(), versions=VERSIONS
+    )
+    assert jira2.moved() == ["MOFA-17"], lines2
+
+
+def test_printed_lines_hold_no_branch_names_or_git_errors(tmp_path):
+    ado = Ado(tmp_path)
+    ado.commit("composer", "feat: a (AB#1232)", branch="feature/secret-branch-name")
+    jira, lines, _, _ = run(ado, [issue("MOFA-21", 1232)])
+    assert "secret-branch-name" not in "\n".join(lines)
+    git(tmp_path / "composer", "remote", "set-url", "origin", str(tmp_path / "nowhere-path.git"))
+    _, lines, _, failed = run(ado, [issue("MOFA-21", 1232)])
+    assert failed and lines == ["MOFA-21: left, the ADO clones could not be read (composer: git fetch failed)"]
