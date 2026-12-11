@@ -1,0 +1,308 @@
+"""atl_agent.release_mofa (refs BASITA-208): MOFA Ready for Release -> Released when every commit naming the issue is in
+ADO origin/main of the local clones. Offline: real throwaway git repos, a fake Jira."""
+
+import json
+import subprocess
+from urllib.parse import parse_qs, urlparse
+
+import pytest
+
+from atl_agent import AtlClient
+from atl_agent.release_mofa import (
+    JQL,
+    LOG_HEADING,
+    MofaGit,
+    ado_id,
+    append_log,
+    main,
+    names_issue,
+    release_issues,
+)
+
+TOKEN = "tok-" + "m" * 12  # assembled at runtime; not a real credential
+CLOUD = "cloud-1"
+RFR = "Ready for Release"
+VERSIONS = frozenset({"MOFA 0.2"})
+ENV = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+
+
+def git(cwd, *args):
+    import os
+
+    return subprocess.run(
+        ["git", "-C", str(cwd), *args], check=True, capture_output=True, text=True, env={**os.environ, **ENV}
+    ).stdout
+
+
+class Ado:
+    """A fake ADO: a bare `origin` per repo and a clone under `base`, like ~/Code/mazeed/mofa."""
+
+    count = 0
+
+    def __init__(self, base, repos=("composer", "frontend")):
+        self.base = base
+        self.origin = {}
+        for repo in repos:
+            bare = base / "_origin" / f"{repo}.git"
+            subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
+            work = base / repo
+            subprocess.run(["git", "clone", "-q", str(bare), str(work)], check=True, capture_output=True)
+            git(work, "checkout", "-q", "-B", "main")
+            self.origin[repo] = bare
+            self.commit(repo, "init")
+
+    def commit(self, repo, message, branch="main", file=None):
+        work = self.base / repo
+        git(work, "checkout", "-q", "-B", branch, *([] if branch == "main" else ["main"]))
+        Ado.count += 1
+        name = file or f"f{Ado.count}.txt"
+        (work / name).write_text(message)
+        git(work, "add", "-A")
+        git(work, "commit", "-q", "-m", message)
+        git(work, "push", "-q", "origin", branch)
+        git(work, "checkout", "-q", "main")
+
+    def clone_view(self, repos=None):
+        return MofaGit(str(self.base), tuple(repos or self.origin), fetch=True)
+
+
+def issue(key, ado=None, status=RFR, kind="Story", fixes=("MOFA 0.2",), labels=()):
+    summary = f"[ADO-{ado}] text" if ado else "text"
+    return {
+        "key": key,
+        "summary": summary,
+        "status": status,
+        "type": kind,
+        "labels": list(labels),
+        "fix_versions": list(fixes),
+    }
+
+
+class FakeJira:
+    def __init__(self, issues):
+        self.issues = {i["key"]: dict(i) for i in issues}
+        self.calls = []
+
+    def _row(self, i):
+        fields = {
+            "summary": i["summary"],
+            "status": {"name": i["status"]},
+            "issuetype": {"name": i["type"]},
+            "labels": i["labels"],
+            "fixVersions": [{"name": n} for n in i["fix_versions"]],
+        }
+        return {"key": i["key"], "fields": fields}
+
+    def __call__(self, method, url, headers, body):
+        path = url.split(CLOUD, 1)[1]
+        payload = json.loads(body) if body else None
+        self.calls.append((method, path, payload))
+        parsed = urlparse(path)
+        if method == "GET" and parsed.path == "/rest/api/3/search/jql":
+            jql = parse_qs(parsed.query)["jql"][0]
+            if jql.startswith("key = "):
+                key = jql.split(" = ", 1)[1]
+                return 200, json.dumps({"issues": [self._row(self.issues[key])] if key in self.issues else []})
+            assert jql == JQL
+            rows = [self._row(i) for i in self.issues.values() if i["status"] == RFR and i["type"] != "Epic"]
+            return 200, json.dumps({"issues": rows})
+        key = parsed.path.split("/")[5]
+        if method == "GET" and parsed.path.endswith("/transitions"):
+            return 200, json.dumps(
+                {"transitions": [{"id": "31", "to": {"name": "Released", "statusCategory": {"key": "done"}}}]}
+            )
+        if method == "POST" and parsed.path.endswith("/transitions"):
+            self.issues[key]["status"] = "Released"
+            return 204, ""
+        if method == "POST" and parsed.path.endswith("/comment"):
+            return 201, json.dumps({"id": "9"})
+        raise AssertionError(f"unexpected call {method} {path}")
+
+    def moved(self):
+        return [p.split("/")[5] for m, p, _ in self.calls if m == "POST" and p.endswith("/transitions")]
+
+    def writes(self):
+        return [(m, p) for m, p, _ in self.calls if m != "GET"]
+
+    def comment_text(self, key):
+        for m, p, payload in self.calls:
+            if m == "POST" and p.endswith("/comment") and p.split("/")[5] == key:
+                return "\n".join(
+                    "".join(n.get("text", "") for n in para.get("content", [])) for para in payload["body"]["content"]
+                )
+        return ""
+
+
+def run(ado, issues, dry_run=False, versions=VERSIONS):
+    jira = FakeJira(issues)
+    client = AtlClient("sherif", CLOUD, TOKEN, transport=jira)
+    lines, moved, failed = release_issues(client, ado.clone_view(), dry_run, versions=versions)
+    return jira, lines, moved, failed
+
+
+# ---------- matching ----------
+
+
+@pytest.mark.parametrize(
+    "message, named",
+    [
+        ("fix(x): thing (User Story AB#1232)", True),
+        ("fix(x): thing (AB#1475, AB#1232)", True),
+        ("fix(x): thing AB#12320", False),
+        ("fix(x): thing AB#123", False),
+        ("MOFA-21: thing", True),
+        ("mofa-21 thing", True),
+        ("MOFA-210: thing", False),
+        ("MOFA-2 thing", False),
+        ("XMOFA-21 thing", False),
+        ("nothing here", False),
+    ],
+)
+def test_names_issue_whole_token_only(message, named):
+    assert names_issue(message, "MOFA-21", "1232") is named
+
+
+def test_ado_id_from_summary_prefix():
+    assert ado_id({"summary": "[ADO-1232] A body"}) == "1232"
+    assert ado_id({"summary": "A body [ADO-1232]"}) == ""
+    assert ado_id({}) == ""
+
+
+# ---------- the rule, on real git ----------
+
+
+def test_releases_when_every_commit_is_in_main_and_comments_evidence(tmp_path):
+    ado = Ado(tmp_path)
+    ado.commit("composer", "feat: a (AB#1232)")
+    ado.commit("frontend", "feat: b (AB#1232)")
+    jira, lines, moved, failed = run(ado, [issue("MOFA-21", 1232)])
+    assert lines == ["MOFA-21: Ready for Release -> Released (2 commit(s) in main)"]
+    assert jira.moved() == ["MOFA-21"] and not failed
+    assert len(moved) == 1 and "MOFA-21" in moved[0] and "text" not in moved[0]  # keys and counts only
+    text = jira.comment_text("MOFA-21")
+    assert "AB#1232" in text and "composer" in text and "frontend" in text and "Sherif" in text
+
+
+def test_leaves_when_a_commit_sits_only_on_another_origin_branch(tmp_path):
+    ado = Ado(tmp_path)
+    ado.commit("composer", "feat: a (AB#1232)")
+    ado.commit("frontend", "feat: b (AB#1232)", branch="feature/x")
+    jira, lines, _, _ = run(ado, [issue("MOFA-21", 1232)])
+    assert jira.moved() == [] and jira.writes() == []
+    assert "not in main yet, first on origin/feature/x (frontend)" in lines[0]
+
+
+def test_squash_merged_branch_leftover_is_not_pending(tmp_path):
+    ado = Ado(tmp_path)
+    ado.commit("composer", "feat: a (AB#1232)", branch="feature/x", file="same.txt")
+    # the same change reaches main as a different commit (squash/rebase): patch-equivalent
+    work = tmp_path / "composer"
+    (work / "same.txt").write_text("feat: a (AB#1232)")
+    git(work, "add", "-A")
+    git(work, "commit", "-q", "-m", "Merged PR: feat: a (AB#1232)")
+    git(work, "push", "-q", "origin", "main")
+    jira, lines, _, _ = run(ado, [issue("MOFA-21", 1232)])
+    assert jira.moved() == ["MOFA-21"], lines
+
+
+def test_leaves_when_nothing_names_it_in_main(tmp_path):
+    ado = Ado(tmp_path)
+    ado.commit("composer", "feat: other (AB#9999)")
+    jira, lines, _, _ = run(ado, [issue("MOFA-21", 1232)])
+    assert jira.writes() == [] and "no commit in ADO main names it yet" in lines[0]
+
+
+def test_commit_naming_the_jira_key_counts(tmp_path):
+    ado = Ado(tmp_path)
+    ado.commit("composer", "feat: a (MOFA-30)")
+    jira, _, _, _ = run(ado, [issue("MOFA-30")])
+    assert jira.moved() == ["MOFA-30"]
+
+
+def test_no_ado_issue_with_no_commit_is_released_but_a_mirrored_one_is_not(tmp_path):
+    ado = Ado(tmp_path)
+    jira, lines, _, _ = run(ado, [issue("MOFA-103", labels=["no-ado"]), issue("MOFA-104")])
+    assert jira.moved() == ["MOFA-103"]
+    assert "MOFA-104: left, no ADO id and no commit names it" in lines
+    assert "Basita-only" in jira.comment_text("MOFA-103")
+
+
+def test_other_statuses_epics_hold_label_and_versions_are_left(tmp_path):
+    ado = Ado(tmp_path)
+    ado.commit("composer", "feat: (AB#1) (AB#2) (AB#3) (AB#4) (AB#5) (AB#6)")
+    issues = [
+        issue("MOFA-1", 1, status="Ready for Acceptance"),
+        issue("MOFA-2", 2, kind="Epic"),
+        issue("MOFA-3", 3, labels=["release-hold"]),
+        issue("MOFA-4", 4, fixes=("MOFA 0.3",)),
+        issue("MOFA-5", 5, fixes=()),
+        issue("MOFA-6", 6),
+    ]
+    jira = FakeJira(issues)
+    client = AtlClient("sherif", CLOUD, TOKEN, transport=jira)
+    lines, _, _ = release_issues(client, ado.clone_view(), issues=issues, versions=VERSIONS)
+    assert jira.moved() == ["MOFA-6"]
+    assert any("only Ready for Release moves" in ln for ln in lines)
+    assert any("Epic" in ln for ln in lines) and any("release-hold" in ln for ln in lines)
+    assert any("planned work" in ln for ln in lines) and any("no Fix Version" in ln for ln in lines)
+
+
+def test_dry_run_writes_nothing(tmp_path):
+    ado = Ado(tmp_path)
+    ado.commit("composer", "feat: a (AB#1232)")
+    jira, lines, moved, _ = run(ado, [issue("MOFA-21", 1232)], dry_run=True)
+    assert lines == ["MOFA-21: would move Ready for Release -> Released (1 commit(s) in main)"]
+    assert jira.writes() == [] and moved == []
+
+
+def test_a_failed_fetch_or_missing_clone_releases_nothing(tmp_path):
+    ado = Ado(tmp_path)
+    ado.commit("composer", "feat: a (AB#1232)")
+    git(tmp_path / "composer", "remote", "set-url", "origin", str(tmp_path / "nowhere.git"))
+    jira, lines, _, failed = run(ado, [issue("MOFA-21", 1232)])
+    assert failed and jira.writes() == [] and "could not be read" in lines[0]
+    ado2 = Ado(tmp_path / "b")
+    jira2 = FakeJira([issue("MOFA-21", 1232)])
+    client = AtlClient("sherif", CLOUD, TOKEN, transport=jira2)
+    lines2, _, failed2 = release_issues(
+        client,
+        MofaGit(str(tmp_path / "b"), ("composer", "absent"), fetch=False),
+        issues=[issue("MOFA-21", 1232)],
+        versions=VERSIONS,
+    )
+    assert failed2 and jira2.writes() == [] and "no clone" in lines2[0] and ado2
+
+
+def test_status_changed_between_search_and_move_is_left(tmp_path):
+    ado = Ado(tmp_path)
+    ado.commit("composer", "feat: a (AB#1232)")
+    jira = FakeJira([issue("MOFA-21", 1232)])
+    listed = [dict(jira.issues["MOFA-21"])]
+    jira.issues["MOFA-21"]["status"] = "Released"
+    client = AtlClient("sherif", CLOUD, TOKEN, transport=jira)
+    lines, _, _ = release_issues(client, ado.clone_view(), issues=listed, versions=VERSIONS)
+    assert jira.writes() == [] and "now in Released" in lines[0]
+
+
+# ---------- log and command line ----------
+
+
+def test_append_log_adds_its_own_section_once(tmp_path):
+    log = tmp_path / "a.md"
+    log.write_text("# x\n")
+    append_log(str(log), ["| t | MOFA-1 | a -> b | 1 commit(s) in main |"])
+    append_log(str(log), ["| t | MOFA-2 | a -> b | 1 commit(s) in main |"])
+    assert log.read_text().count(LOG_HEADING) == 1 and "MOFA-2" in log.read_text()
+    append_log(str(log), [])
+
+
+def test_main_dry_run_and_refusals(tmp_path, capsys):
+    ado = Ado(tmp_path)
+    ado.commit("composer", "feat: a (AB#1232)")
+    jira = FakeJira([issue("MOFA-21", 1232)])
+    argv = ["--agent", "sherif", "--versions", "MOFA 0.2", "--clones", str(tmp_path), "--repos", "composer,frontend"]
+    assert main(argv + ["--dry-run"], environ={"ATL_TOKEN": TOKEN, "ATL_CLOUD_ID": CLOUD}, transport=jira) == 0
+    out = capsys.readouterr().out
+    assert "MOFA-21: would move" in out and jira.writes() == []
+    assert main(["--agent", "sherif", "--versions", " , "]) == 2
+    assert main(["--agent", "sherif", "--versions", "MOFA 0.2", "--repos", ","]) == 2
