@@ -14,9 +14,10 @@ For each issue, in the clones of every repository:
     (`<local sha> <ADO sha>` per line, each ADO sha checked to be in origin/main), never dropped by loosening the check;
   - a ticket with a line in `--claims` (`MOFA-118 <sha> ...`, kept by whoever pushes the batch; no Basita key ever
     reaches ADO) is judged on its own claimed commits: each must be in origin/main (a claimed sha found nowhere leaves
-    it), and a sibling's claimed commits and the shared-AB# wait don't apply to it;
-  - otherwise one ADO story is often several MOFA issues (commits carry only AB#): an issue whose AB# is shared is
-    released only when every issue that mirrors it is in Ready for Release or Released;
+    it), and a sibling's claimed commits and the shared-AB# rule don't apply to it;
+  - otherwise one ADO story is often several MOFA issues (commits carry only AB#, so an AB# match could be another
+    key's commit): an issue without claims whose AB# is shared with another issue never releases, with an
+    ATTENTION line; an unshared AB# works as before;
   - otherwise it moves to Released, with a comment naming the repositories and commits.
 A `no-ado` issue with no ADO id (Basita-only work such as documentation, not shipped through ADO) with no commit at all
 is released like DFP's «no PR» case. It never moves an issue from another status, never an Epic, never an issue with the
@@ -314,16 +315,6 @@ def decide(issue: dict, shipped: list, pending: list) -> tuple[str, str]:
     return "leave", "no commit in ADO main names it yet" if ado_id(issue) else "no ADO id and no commit names it"
 
 
-def shared_block(ado: str, key: str, group: dict[str, list[dict]]) -> str:
-    """Why an ADO id shared with other MOFA issues keeps this one, or "": every issue that mirrors the same ADO story
-    must be in Ready for Release or Released (one story is often several issues, and commits carry only AB#)."""
-    others = [i for i in group.get(ado, []) if i["key"] != key]
-    waiting = [i["key"] for i in others if (i.get("status") or "").lower() not in OK_STATUSES]
-    if waiting:
-        return f"AB#{ado} is shared with {', '.join(sorted(waiting))}, not yet in {FROM} or {TO}"
-    return ""
-
-
 def gate_code(text: str) -> str:
     """A short code for a version_gate() reason."""
     if "no current versions" in text:
@@ -444,10 +435,9 @@ def release_issues(
                 rec(key, "left", part, len(shipped), len(pending))
                 continue
         else:
-            shared = shared_block(ado, key, group) if ado else ""
-            if shared:
-                lines.append(f"{key}: left, {shared}")
-                rec(key, "left", "shared_ab_wait")
+            if ado and any(i["key"] != key for i in group.get(ado, [])):
+                lines.append(f"ATTENTION {key}: left, AB#{ado} shared, no claims (list its commits in the claims)")
+                rec(key, "left", "shared_no_claims")
                 continue
             shipped, pending = git.evidence(key, ado)
         chain = chain_of(key)
