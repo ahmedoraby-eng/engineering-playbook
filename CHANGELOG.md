@@ -5,7 +5,7 @@ Notable changes to the playbook, newest first. Each entry links to the pull requ
 ## Unreleased
 
 ### Added (MOFA release, per-ticket claims and checkout guard; follow-up to #86, refs BASITA-208)
-- `release_mofa --claims FILE` (`MOFA-n <sha> ...` lines): a ticket with claims is judged on its own claimed commits (each must be in origin/main, a claimed sha found nowhere leaves it); a sibling's claimed commits and the shared-AB# wait no longer apply to it; unclaimed commits naming the AB# still block. A malformed line fails closed. No Basita key ever goes into an ADO commit.
+- `release_mofa --claims FILE_OR_FOLDER` (`MOFA-n <sha> ...` lines, or Malek's push-batch files: exactly one fenced `claims` block each): a ticket with claims is judged on its own claimed commits (each must be in origin/main, a claimed sha found nowhere leaves it); a sibling's claimed commits and the shared-AB# wait no longer apply to it; unclaimed commits naming the AB# still block. A malformed line fails closed. No Basita key ever goes into an ADO commit.
 - The job runs only from a playbook checkout that contains c3911b2 (`--require-commit`, empty to skip): otherwise it reads and releases nothing and exits 1.
 
 ### Added (MOFA auto-release; refs BASITA-208, Ahmed 11/12/2026)

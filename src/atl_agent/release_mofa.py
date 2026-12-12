@@ -143,25 +143,33 @@ class MofaGit:
         self.loaded = True
 
     def _load_claims(self) -> None:
-        """Per-ticket claims: `MOFA-118 <sha> [<sha> ...]` per line (a sha prefix of 7 or more, any clone). ADO commits
-        carry only AB#, never a Basita key, so a ticket that shares its AB# with others says here which commits are its
-        own. A malformed line is an error: the claims decide a release."""
+        """Per-ticket claims: `MOFA-118 <sha> [<sha> ...]` per line (7 to 40 hex chars, any clone). ADO commits carry
+        only AB#, never a Basita key, so a ticket that shares its AB# with others says here which commits are its own.
+        `--claims` is a file or a folder of `*.md` / `*.txt` files. A file holding a fenced block with the info string
+        `claims` (Malek's push-batch files) is read from that block, and must hold exactly one; any other file is plain
+        lines, `#` starts a comment. A malformed line is an error: the claims decide a release."""
         if not self.claims_file:
             return
+        base = Path(self.claims_file).expanduser()
         try:
-            text = Path(self.claims_file).expanduser().read_text(encoding="utf-8")
+            files = sorted(f for f in base.iterdir() if f.suffix in (".md", ".txt")) if base.is_dir() else [base]
+            texts = [f.read_text(encoding="utf-8") for f in files]
         except OSError as error:
             raise AtlError("the claims file could not be read") from error
+        for text in texts:
+            fenced = re.findall(r"^```claims[ \t]*\n(.*?)^```[ \t]*$", text, flags=re.DOTALL | re.MULTILINE)
+            if "```claims" in text and len(fenced) != 1:
+                raise AtlError("a claims file must hold exactly one claims block")
+            self._parse_claims(fenced[0] if fenced else text)
+
+    def _parse_claims(self, text: str) -> None:
         for number, line in enumerate(text.splitlines(), 1):
             fields = line.split("#", 1)[0].split()
             if not fields:
                 continue
             key, shas = fields[0].upper(), [f.lower() for f in fields[1:]]
-            if (
-                not re.fullmatch(rf"{PROJECT}-\d+", key)
-                or not shas
-                or any(not re.fullmatch(r"[0-9a-f]{7,40}", x) for x in shas)
-            ):
+            valid = [bool(re.fullmatch(r"[0-9a-f]{7,40}", x)) for x in shas]
+            if not re.fullmatch(rf"{PROJECT}-\d+", key) or not shas or not all(valid):
                 raise AtlError(f"the claims file has a malformed line ({number})")
             self.claims.setdefault(key, []).extend(shas)
 
@@ -457,7 +465,9 @@ def main(
         help="run only when this commit is an ancestor of the playbook checkout's HEAD (empty: no check)",
     )
     parser.add_argument(
-        "--claims", default="", help="file of `MOFA-n <sha> ...` lines: the commits that are one ticket's own"
+        "--claims",
+        default="",
+        help="file or folder of `MOFA-n <sha> ...` lines (or push-batch files with a claims block)",
     )
     parser.add_argument(
         "--superseded", default="", help="file of `<local sha> <ADO sha>` lines: reshaped commits already in ADO main"

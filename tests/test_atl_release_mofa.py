@@ -7,7 +7,7 @@ from urllib.parse import parse_qs, urlparse
 
 import pytest
 
-from atl_agent import AtlClient
+from atl_agent import AtlClient, AtlError
 from atl_agent.release_mofa import (
     ALL_JQL,
     JQL,
@@ -500,3 +500,34 @@ def test_main_refuses_when_the_checkout_lacks_the_required_commit(tmp_path, caps
     assert "does not contain 0000000" in capsys.readouterr().err
     assert jira.calls == [] and ado
     assert main(argv + ["--dry-run", "--require-commit", ""], environ=env, transport=jira) == 0
+
+
+def test_claims_read_from_a_fenced_block_in_batch_files_in_a_folder(tmp_path):
+    ado = Ado(tmp_path)
+    ado.commit("composer", "fix: small defect (AB#1451)")
+    full = sha_of(tmp_path / "composer")
+    folder = tmp_path / "claims"
+    folder.mkdir()
+    (folder / "batch4.md").write_text(f"# Batch 4\nnotes MOFA-999 nonsense\n```claims\nMOFA-118 {full}\n```\nmore\n")
+    (folder / "ignore.json").write_text("not read")
+    view = MofaGit(str(tmp_path), ("composer", "frontend"), claims=str(folder))
+    jira = FakeJira([issue("MOFA-118", 1451), issue("MOFA-115", 1451, status="Refinement")])
+    release_issues(AtlClient("sherif", CLOUD, TOKEN, transport=jira), view, versions=VERSIONS)
+    assert jira.moved() == ["MOFA-118"] and view.claims == {"MOFA-118": [full]}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "```claims\nMOFA-1 abcdef1\n```\n```claims\nMOFA-2 abcdef1\n```\n",
+        "```claims\nMOFA-1 abcdef1\n",
+        "```claims\nMOFA-1\n```\n",
+    ],
+)
+def test_a_batch_file_with_two_blocks_an_open_block_or_a_bad_line_fails_closed(tmp_path, text):
+    Ado(tmp_path)
+    path = tmp_path / "b.md"
+    path.write_text(text)
+    view = MofaGit(str(tmp_path), ("composer",), claims=str(path))
+    with pytest.raises(AtlError):
+        view.load()
