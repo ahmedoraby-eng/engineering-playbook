@@ -17,6 +17,7 @@ from atl_agent.release_mofa import (
     append_log,
     main,
     names_issue,
+    playbook_has,
     release_issues,
 )
 
@@ -385,3 +386,117 @@ def test_printed_lines_hold_no_branch_names_or_git_errors(tmp_path):
     git(tmp_path / "composer", "remote", "set-url", "origin", str(tmp_path / "nowhere-path.git"))
     _, lines, _, failed = run(ado, [issue("MOFA-21", 1232)])
     assert failed and lines == ["MOFA-21: left, the ADO clones could not be read (composer: git fetch failed)"]
+
+
+# ---------- per-ticket claims and the checkout guard (follow-up to #86) ----------
+
+
+def claims_file(tmp_path, text):
+    path = tmp_path / "claims.txt"
+    path.write_text(text)
+    return str(path)
+
+
+def sha_of(repo_path, ref="origin/main"):
+    return git(repo_path, "rev-parse", ref).strip()
+
+
+def test_claimed_ticket_releases_without_waiting_for_its_siblings(tmp_path):
+    ado = Ado(tmp_path)
+    ado.commit("composer", "fix: small defect (AB#1451)")
+    claim = sha_of(tmp_path / "composer")[:10]
+    path = claims_file(tmp_path, f"MOFA-118 {claim}  # the defect\n")
+    view = MofaGit(str(tmp_path), ("composer", "frontend"), claims=path)
+    issues = [issue("MOFA-118", 1451), issue("MOFA-115", 1451, status="Refinement")]
+    jira = FakeJira(issues)
+    lines, _, _ = release_issues(AtlClient("sherif", CLOUD, TOKEN, transport=jira), view, versions=VERSIONS)
+    assert jira.moved() == ["MOFA-118"], lines
+    # the same ticket without a claim waits for the sibling (per story)
+    jira2 = FakeJira(issues)
+    lines2, _, _ = release_issues(
+        AtlClient("sherif", CLOUD, TOKEN, transport=jira2), ado.clone_view(), versions=VERSIONS
+    )
+    assert jira2.writes() == [] and "shared with MOFA-115" in lines2[0]
+
+
+def test_a_siblings_claimed_pending_commit_does_not_block_but_an_unclaimed_one_does(tmp_path):
+    ado = Ado(tmp_path)
+    ado.commit("composer", "fix: small defect (AB#1451)")
+    mine = sha_of(tmp_path / "composer")[:10]
+    sibling = local_commit(ado, "composer", "feat: feed (AB#1451)")  # unpushed, belongs to MOFA-115
+    path = claims_file(tmp_path, f"MOFA-118 {mine}\nMOFA-115 {sibling[:10]}\n")
+    issues = [issue("MOFA-118", 1451), issue("MOFA-115", 1451, status="Refinement")]
+    jira = FakeJira(issues)
+    view = MofaGit(str(tmp_path), ("composer", "frontend"), claims=path)
+    release_issues(AtlClient("sherif", CLOUD, TOKEN, transport=jira), view, versions=VERSIONS)
+    assert jira.moved() == ["MOFA-118"]
+    # an unclaimed unpushed AB#1451 commit may be MOFA-118's own: it blocks
+    local_commit(ado, "composer", "fix: more (AB#1451)")
+    jira2 = FakeJira(issues)
+    view2 = MofaGit(str(tmp_path), ("composer", "frontend"), claims=path)
+    lines, _, _ = release_issues(AtlClient("sherif", CLOUD, TOKEN, transport=jira2), view2, versions=VERSIONS)
+    assert jira2.writes() == [] and "not in ADO main yet" in lines[0]
+
+
+def test_a_claimed_commit_that_is_not_pushed_or_not_found_leaves_the_ticket(tmp_path):
+    ado = Ado(tmp_path)
+    unpushed = local_commit(ado, "composer", "fix: mine (AB#1451)")
+    for text, expect in (
+        (f"MOFA-118 {unpushed[:10]}\n", "not in ADO main yet"),
+        ("MOFA-118 deadbeef\n", "claimed commit(s) not found"),
+    ):
+        jira = FakeJira([issue("MOFA-118", 1451)])
+        view = MofaGit(str(tmp_path), ("composer", "frontend"), claims=claims_file(tmp_path, text))
+        lines, _, _ = release_issues(AtlClient("sherif", CLOUD, TOKEN, transport=jira), view, versions=VERSIONS)
+        assert jira.writes() == [] and expect in lines[0], lines
+
+
+@pytest.mark.parametrize("text", ["MOFA-118\n", "MOFA-118 xyz\n", "BASITA-1 abcdef1\n", "MOFA-118 abc\n"])
+def test_malformed_claims_fail_closed(tmp_path, text):
+    ado = Ado(tmp_path)
+    ado.commit("composer", "fix: a (AB#1451)")
+    jira = FakeJira([issue("MOFA-118", 1451)])
+    view = MofaGit(str(tmp_path), ("composer", "frontend"), claims=claims_file(tmp_path, text))
+    lines, _, failed = release_issues(AtlClient("sherif", CLOUD, TOKEN, transport=jira), view, versions=VERSIONS)
+    assert failed and jira.writes() == [] and "could not be read" in lines[0]
+
+
+def test_guard_runs_only_when_the_required_commit_is_an_ancestor(tmp_path):
+    repo = tmp_path / "pb"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
+    (repo / "a").write_text("1")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "one")
+    first = git(repo, "rev-parse", "HEAD").strip()
+    git(repo, "checkout", "-q", "-b", "side")
+    (repo / "b").write_text("2")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "two")
+    second = git(repo, "rev-parse", "HEAD").strip()
+    git(repo, "checkout", "-q", "main")
+    git(repo, "checkout", "-q", "-b", "other")
+    assert playbook_has(first, where=str(repo)) is True
+    assert playbook_has(second, where=str(repo)) is False  # on a side branch, not in HEAD
+    assert playbook_has("0000000", where=str(repo)) is False
+    assert playbook_has(first, where=str(tmp_path)) is False  # not a git checkout
+
+
+def test_main_refuses_when_the_checkout_lacks_the_required_commit(tmp_path, capsys):
+    ado = Ado(tmp_path)
+    jira = FakeJira([issue("MOFA-21", 1232)])
+    argv = [
+        "--agent",
+        "sherif",
+        "--versions",
+        "MOFA 0.2",
+        "--clones",
+        str(tmp_path),
+        "--repos",
+        "composer",
+        "--no-fetch",
+    ]
+    env = {"ATL_TOKEN": TOKEN, "ATL_CLOUD_ID": CLOUD}
+    assert main(argv + ["--require-commit", "0000000"], environ=env, transport=jira) == 1
+    assert "does not contain 0000000" in capsys.readouterr().err
+    assert jira.calls == [] and ado
+    assert main(argv + ["--dry-run", "--require-commit", ""], environ=env, transport=jira) == 0

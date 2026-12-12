@@ -4,6 +4,10 @@ Notable changes to the playbook, newest first. Each entry links to the pull requ
 
 ## Unreleased
 
+### Added (MOFA release, per-ticket claims and checkout guard; follow-up to #86, refs BASITA-208)
+- `release_mofa --claims FILE` (`MOFA-n <sha> ...` lines): a ticket with claims is judged on its own claimed commits (each must be in origin/main, a claimed sha found nowhere leaves it); a sibling's claimed commits and the shared-AB# wait no longer apply to it; unclaimed commits naming the AB# still block. A malformed line fails closed. No Basita key ever goes into an ADO commit.
+- The job runs only from a playbook checkout that contains c3911b2 (`--require-commit`, empty to skip): otherwise it reads and releases nothing and exits 1.
+
 ### Added (MOFA auto-release; refs BASITA-208, Ahmed 11/12/2026)
 - `python -m atl_agent.release_mofa`: a MOFA issue in `Ready for Release` moves to `Released` once every commit that names its key (`MOFA-n`) or its ADO id (`AB#n`, from the `[ADO-n]` summary prefix) is in `origin/main` of the local ADO clones (composer, frontend, mofa-governance-body-service) after `git fetch`. A commit only on another `origin/*` branch (not patch-equivalent to main) keeps it; no commit at all keeps a mirrored issue; a `no-ado` issue with no commit is released like DFP's «no PR» case. Same guards as release.py (Epic, `release-hold`, Fix Version gate, re-read before the move); a failed fetch or read releases nothing. Read only on ADO; output and log carry keys and counts, never ticket text. Unpushed commits on a clone's local `main` also keep an issue (a reviewed `--superseded` list of `<local sha> <ADO sha>` handles reshaped commits). An ADO id shared by several MOFA issues releases only when every one of them is in Ready for Release or Released. Printed lines carry repo folder names and counts only (no branch names, no git stderr). Wired by basita-ops `jira-attention.sh` behind `AUTO_RELEASE_MOFA` (ships `off`).
 
