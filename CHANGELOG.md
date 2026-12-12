@@ -4,6 +4,9 @@ Notable changes to the playbook, newest first. Each entry links to the pull requ
 
 ## Unreleased
 
+### Changed (MOFA release: a shared AB# without claims never releases; refs BASITA-208)
+- A key without claims whose AB# is shared with another MOFA issue is never released and gets `ATTENTION <key>: left, AB#<id> shared, no claims` (reason `shared_no_claims`). An unshared AB# works as before; a key with claims is judged on its claims only. This replaces the old «wait until every sibling is Ready for Release or Released» rule (`shared_ab_wait`).
+
 ### Added (MOFA release: chains across keys; refs BASITA-208)
 - `release_mofa --manifest release.manifest`: a key in a `chain|name|MOFA-a,MOFA-b|branch` line moves only when EVERY key of the chain is fully in ADO main through its CLAIMS (a member without claims is never complete: AB# ids are shared across keys); otherwise reason `partial_chain` and an `ATTENTION` line for each member. The manifest is read fresh each run; unreadable or a malformed chain line releases nothing. One squash sha claimed by several keys is fine.
 

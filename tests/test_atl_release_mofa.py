@@ -361,23 +361,18 @@ def test_superseded_list_clears_a_reshaped_commit_only_when_its_ado_copy_is_in_m
     assert jira2.writes() == [] and "not in ADO main yet" in lines2[0]
 
 
-def test_shared_ado_id_waits_for_every_issue_that_mirrors_it(tmp_path):
+def test_shared_ado_id_without_claims_never_releases_and_says_so(tmp_path):
     ado = Ado(tmp_path)
-    ado.commit("composer", "feat: a (AB#910)")
-    other = issue("MOFA-110", 910, status="In Development")
-    jira = FakeJira([issue("MOFA-17", 910), other])
-    client = AtlClient("sherif", CLOUD, TOKEN, transport=jira)
-    lines, _, _ = release_issues(client, ado.clone_view(), versions=VERSIONS)
-    assert jira.writes() == []
-    assert lines == [f"MOFA-17: left, AB#910 is shared with MOFA-110, not yet in {RFR} or Released"]
-    jira.issues["MOFA-110"]["status"] = RFR
-    lines, _, _ = release_issues(client, ado.clone_view(), versions=VERSIONS)
-    assert sorted(jira.moved()) == ["MOFA-110", "MOFA-17"], lines
-    jira2 = FakeJira([issue("MOFA-17", 910), issue("MOFA-110", 910, status="Released")])
-    lines2, _, _ = release_issues(
-        AtlClient("sherif", CLOUD, TOKEN, transport=jira2), ado.clone_view(), versions=VERSIONS
-    )
-    assert jira2.moved() == ["MOFA-17"], lines2
+    ado.commit("composer", "feat: a (AB#1476)")
+    for sibling_status in ("In Development", RFR, "Released"):
+        jira = FakeJira([issue("MOFA-120", 1476), issue("MOFA-128", 1476, status=sibling_status)])
+        client = AtlClient("sherif", CLOUD, TOKEN, transport=jira)
+        lines, _, _ = release_issues(client, ado.clone_view(), versions=VERSIONS)
+        assert jira.writes() == []
+        assert lines[0] == "ATTENTION MOFA-120: left, AB#1476 shared, no claims (list its commits in the claims)"
+    solo = FakeJira([issue("MOFA-120", 1476)])  # an unshared AB# keeps working
+    release_issues(AtlClient("sherif", CLOUD, TOKEN, transport=solo), ado.clone_view(), versions=VERSIONS)
+    assert solo.moved() == ["MOFA-120"]
 
 
 def test_printed_lines_hold_no_branch_names_or_git_errors(tmp_path):
@@ -413,12 +408,12 @@ def test_claimed_ticket_releases_without_waiting_for_its_siblings(tmp_path):
     jira = FakeJira(issues)
     lines, _, _ = release_issues(AtlClient("sherif", CLOUD, TOKEN, transport=jira), view, versions=VERSIONS)
     assert jira.moved() == ["MOFA-118"], lines
-    # the same ticket without a claim waits for the sibling (per story)
+    # the same ticket without a claim never releases while its AB# is shared
     jira2 = FakeJira(issues)
     lines2, _, _ = release_issues(
         AtlClient("sherif", CLOUD, TOKEN, transport=jira2), ado.clone_view(), versions=VERSIONS
     )
-    assert jira2.writes() == [] and "shared with MOFA-115" in lines2[0]
+    assert jira2.writes() == [] and "AB#1451 shared, no claims" in lines2[0]
 
 
 def test_a_siblings_claimed_pending_commit_does_not_block_but_an_unclaimed_one_does(tmp_path):
@@ -597,7 +592,7 @@ def test_json_out_reason_codes_for_pending_shared_and_missing_claims(tmp_path):
     ]
     rc, out, _ = run_json(tmp_path, issues)
     reasons = {i["key"]: (i["verdict"], i["reason"]) for i in read_json(out)["issues"]}
-    assert reasons["MOFA-17"] == ("left", "shared_ab_wait")
+    assert reasons["MOFA-17"] == ("left", "shared_no_claims")
     assert reasons["MOFA-30"] == ("left", "pending_unpushed")  # AB#1461 is only on local main
     claims = tmp_path / "claims.txt"
     claims.write_text("MOFA-17 deadbeef1\n")
