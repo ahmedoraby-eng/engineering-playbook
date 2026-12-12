@@ -678,3 +678,98 @@ def test_the_whole_chain_in_ado_main_releases_after_the_batch_is_merged(tmp_path
     rc, out, _ = run_json(tmp_path, [issue("MOFA-43")])
     row = read_json(out)["issues"][0]
     assert (row["verdict"], row["reason"], row["shipped"], row["pending"]) == ("release", "ok", 2, 0)
+
+
+# --- chains across keys (release.manifest) and a squash sha claimed by several keys ---
+
+
+def chain_manifest(tmp_path, *chains):
+    path = tmp_path / "release.manifest"
+    path.write_text(
+        "# manifest\nhold|MOFA-1|x|y\n" + "".join(f"chain|c{i}|{c}|integration/c{i}\n" for i, c in enumerate(chains))
+    )
+    return path
+
+
+def test_a_chain_moves_only_when_every_key_is_fully_in_ado_main(tmp_path, capsys):
+    ado = Ado(tmp_path)
+    ado.commit("composer", "feat: gb side")  # key A, GB only, merged
+    a = sha_of(tmp_path / "composer")
+    ado.commit("frontend", "feat: fe side", branch="batch/03-2026-12-12")  # key B, FE only, not merged
+    b = git(tmp_path / "frontend", "rev-parse", "origin/batch/03-2026-12-12").strip()
+    claims = tmp_path / "claims.txt"
+    claims.write_text(f"MOFA-96 {a[:10]}\nMOFA-100 {b[:10]}\n")
+    manifest = chain_manifest(tmp_path, "MOFA-96,MOFA-100")
+    extra = ["--claims", str(claims), "--manifest", str(manifest)]
+    rc, out, jira = run_json(tmp_path, [issue("MOFA-96", 1), issue("MOFA-100", 2)], extra)
+    rows = {i["key"]: (i["verdict"], i["reason"]) for i in read_json(out)["issues"]}
+    assert rows == {"MOFA-96": ("left", "partial_chain"), "MOFA-100": ("left", "partial_chain")}
+    assert "ATTENTION MOFA-96" in capsys.readouterr().out and jira.writes() == []
+
+
+def test_a_complete_chain_releases_every_member(tmp_path):
+    ado = Ado(tmp_path)
+    ado.commit("composer", "feat: gb side")
+    a = sha_of(tmp_path / "composer")
+    ado.commit("frontend", "feat: fe side")
+    b = sha_of(tmp_path / "frontend")
+    claims = tmp_path / "claims.txt"
+    claims.write_text(f"MOFA-96 {a[:10]}\nMOFA-100 {b[:10]}\n")
+    manifest = chain_manifest(tmp_path, "MOFA-96,MOFA-100")
+    rc, out, _ = run_json(
+        tmp_path, [issue("MOFA-96", 1), issue("MOFA-100", 2)], ["--claims", str(claims), "--manifest", str(manifest)]
+    )
+    assert {i["key"]: i["verdict"] for i in read_json(out)["issues"]} == {"MOFA-96": "release", "MOFA-100": "release"}
+
+
+def test_a_chain_member_with_no_claims_and_not_found_keeps_the_chain_waiting(tmp_path):
+    ado = Ado(tmp_path)
+    ado.commit("composer", "feat: gb side")
+    a = sha_of(tmp_path / "composer")
+    claims = tmp_path / "claims.txt"
+    claims.write_text(f"MOFA-96 {a[:10]}\n")
+    manifest = chain_manifest(tmp_path, "MOFA-96,MOFA-127")  # MOFA-127 unknown to Jira and the claims
+    rc, out, _ = run_json(tmp_path, [issue("MOFA-96", 1)], ["--claims", str(claims), "--manifest", str(manifest)])
+    assert read_json(out)["issues"][0]["reason"] == "partial_chain"
+
+
+def test_an_unreadable_or_malformed_manifest_releases_nothing(tmp_path):
+    ado = Ado(tmp_path)
+    ado.commit("composer", "feat: a (AB#5)")
+    for name, text in (("missing", None), ("bad", "chain|x|MOFA-1|b\n"), ("junk", "chain|x|MOFA-1,oops|b\n")):
+        path = tmp_path / f"{name}.manifest"
+        if text is not None:
+            path.write_text(text)
+        out = tmp_path / "in" / "verified-mofa.json"
+        if out.exists():
+            out.unlink()
+        rc, out, jira = run_json(tmp_path, [issue("MOFA-50", 5)], ["--manifest", str(path)])
+        assert jira.writes() == []
+        assert all(i["verdict"] == "left" for i in read_json(out)["issues"]) if out.exists() else rc != 0
+
+
+def test_one_squash_sha_claimed_by_two_keys_releases_both_once_the_chain_is_complete(tmp_path):
+    ado = Ado(tmp_path)
+    ado.commit("composer", "squash of history work")
+    squash = sha_of(tmp_path / "composer")
+    claims = tmp_path / "claims.txt"
+    claims.write_text(f"MOFA-120 {squash[:10]}\nMOFA-128 {squash[:10]}\n")
+    manifest = chain_manifest(tmp_path, "MOFA-120,MOFA-128")
+    rc, out, _ = run_json(
+        tmp_path, [issue("MOFA-120", 7), issue("MOFA-128", 8)], ["--claims", str(claims), "--manifest", str(manifest)]
+    )
+    assert {i["key"]: i["verdict"] for i in read_json(out)["issues"]} == {"MOFA-120": "release", "MOFA-128": "release"}
+
+
+def test_a_chain_member_without_claims_is_not_complete_even_when_its_shared_ab_is_on_main(tmp_path, capsys):
+    ado = Ado(tmp_path)
+    ado.commit("composer", "feat: history work (AB#1476)")  # 120's commit; AB#1476 is shared with 128
+    first = sha_of(tmp_path / "composer")
+    claims = tmp_path / "claims.txt"
+    claims.write_text(f"MOFA-120 {first[:10]}\n")  # MOFA-128 has no claims at all
+    manifest = chain_manifest(tmp_path, "MOFA-120,MOFA-128")
+    issues = [issue("MOFA-120", 1476), issue("MOFA-128", 1476)]
+    rc, out, jira = run_json(tmp_path, issues, ["--claims", str(claims), "--manifest", str(manifest)])
+    rows = {i["key"]: i["reason"] for i in read_json(out)["issues"]}
+    assert rows["MOFA-120"] == "partial_chain" and rows["MOFA-128"] != "ok" and jira.writes() == []
+    assert "ATTENTION MOFA-120" in capsys.readouterr().out

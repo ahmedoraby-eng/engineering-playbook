@@ -103,7 +103,10 @@ class MofaGit:
         run: Callable = subprocess.run,
         superseded: str = "",
         claims: str = "",
+        manifest: str = "",
     ):
+        self.manifest_file = manifest
+        self.chains: list[tuple[str, ...]] = []
         self.claims_file = claims
         self.claims: dict[str, list[str]] = {}
         self.superseded_file = superseded
@@ -142,7 +145,28 @@ class MofaGit:
             self._open[repo] = self._open_commits(repo)
         self._apply_superseded()
         self._load_claims()
+        self._load_manifest()
         self.loaded = True
+
+    def _load_manifest(self) -> None:
+        """`chain|<name>|MOFA-a,MOFA-b,...|<branch>` lines of release.manifest: keys that ship only together. Read fresh
+        every run. Unreadable or a malformed chain line is an error (fail closed); other line kinds are the merge
+        gate's business and ignored here."""
+        if not self.manifest_file:
+            return
+        try:
+            text = Path(self.manifest_file).expanduser().read_text(encoding="utf-8")
+        except OSError as error:
+            raise AtlError("the release manifest could not be read") from error
+        for number, line in enumerate(text.splitlines(), 1):
+            line = line.split("#", 1)[0].strip()
+            if not line.startswith("chain|"):
+                continue
+            fields = line.split("|")
+            keys = tuple(k.strip().upper() for k in fields[2].split(",")) if len(fields) >= 3 else ()
+            if len(keys) < 2 or not all(re.fullmatch(rf"{PROJECT}-\d+", k) for k in keys):
+                raise AtlError(f"the release manifest has a malformed chain line ({number})")
+            self.chains.append(keys)
 
     def _load_claims(self) -> None:
         """Per-ticket claims: `MOFA-118 <sha> [<sha> ...]` per line (7 to 40 hex chars, any clone). ADO commits carry
@@ -367,6 +391,19 @@ def release_issues(
     for other in everything:
         if ado_id(other):
             group.setdefault(ado_id(other), []).append(other)
+
+    def member_state(member: str) -> tuple[int, bool]:
+        """(commits in main, fully on main) for one key of a chain, through its CLAIMS only: AB# ids are shared across
+        keys, so an AB# match could mark a member complete with another key's commits. No claims = not complete."""
+        claimed = git.claimed_evidence(member)
+        if claimed is None:
+            return 0, False
+        done, pend, miss = claimed
+        return len(done), bool(done) and not pend and not miss
+
+    def chain_of(member: str) -> tuple[str, ...]:
+        return next((c for c in git.chains if member in c), ())
+
     for issue in issues:
         key = issue["key"]
         if not key.startswith(f"{PROJECT}-"):
@@ -413,6 +450,14 @@ def release_issues(
                 rec(key, "left", "shared_ab_wait")
                 continue
             shipped, pending = git.evidence(key, ado)
+        chain = chain_of(key)
+        if chain:
+            states = {m: member_state(m) for m in chain}
+            if not all(done for _, done in states.values()) and any(n for n, _ in states.values()):
+                waiting = ", ".join(m for m in chain if not states[m][1])
+                lines.append(f"ATTENTION {key}: left, its chain is partial ({waiting} not fully in ADO main yet)")
+                rec(key, "left", "partial_chain", len(shipped), len(pending))
+                continue
         verdict, reason = decide(issue, shipped, pending)
         if verdict == "leave":
             partial = bool(pending and shipped)
@@ -562,6 +607,12 @@ def main(
         "--superseded", default="", help="file of `<local sha> <ADO sha>` lines: reshaped commits already in ADO main"
     )
     parser.add_argument(
+        "--manifest",
+        default="",
+        help="release.manifest: keys of a `chain|name|MOFA-a,MOFA-b|branch` line release only when every key of the "
+        "chain is fully in ADO main (unreadable or malformed: nothing is released)",
+    )
+    parser.add_argument(
         "--json-out",
         default="",
         help="read only, never writes to Jira: write the verified file for n8n (schema 1) here, atomically",
@@ -595,7 +646,12 @@ def main(
             agent, default_cloud_id(environ), token, environ.get("BASITA_AGENT_DOMAIN", "basitasolutions.com"), **kwargs
         )
         reader = git or MofaGit(
-            args.clones, repos, fetch=not args.no_fetch, superseded=args.superseded, claims=args.claims
+            args.clones,
+            repos,
+            fetch=not args.no_fetch,
+            superseded=args.superseded,
+            claims=args.claims,
+            manifest=args.manifest,
         )
         records: list[dict] = []
         lines, moved, failed = release_issues(
