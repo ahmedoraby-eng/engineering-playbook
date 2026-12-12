@@ -394,18 +394,13 @@ def release_issues(
     by_key = {i["key"]: i for i in everything}
 
     def member_state(member: str) -> tuple[int, bool]:
-        """(commits in main, fully on main) for one key of a chain; unknown or unverifiable is not complete."""
+        """(commits in main, fully on main) for one key of a chain, through its CLAIMS only: AB# ids are shared across
+        keys, so an AB# match could mark a member complete with another key's commits. No claims = not complete."""
         claimed = git.claimed_evidence(member)
-        if claimed is not None:
-            done, pend, miss = claimed
-            return len(done), bool(done) and not pend and not miss
-        other = by_key.get(member)
-        if other is None:
+        if claimed is None:
             return 0, False
-        if (other.get("status") or "").lower() == TO.lower():
-            return 1, True  # already released after its own check
-        done, pend = git.evidence(member, ado_id(other))
-        return len(done), bool(done) and not pend
+        done, pend, miss = claimed
+        return len(done), bool(done) and not pend and not miss
 
     def chain_of(member: str) -> tuple[str, ...]:
         return next((c for c in git.chains if member in c), ())

@@ -759,3 +759,17 @@ def test_one_squash_sha_claimed_by_two_keys_releases_both_once_the_chain_is_comp
         tmp_path, [issue("MOFA-120", 7), issue("MOFA-128", 8)], ["--claims", str(claims), "--manifest", str(manifest)]
     )
     assert {i["key"]: i["verdict"] for i in read_json(out)["issues"]} == {"MOFA-120": "release", "MOFA-128": "release"}
+
+
+def test_a_chain_member_without_claims_is_not_complete_even_when_its_shared_ab_is_on_main(tmp_path, capsys):
+    ado = Ado(tmp_path)
+    ado.commit("composer", "feat: history work (AB#1476)")  # 120's commit; AB#1476 is shared with 128
+    first = sha_of(tmp_path / "composer")
+    claims = tmp_path / "claims.txt"
+    claims.write_text(f"MOFA-120 {first[:10]}\n")  # MOFA-128 has no claims at all
+    manifest = chain_manifest(tmp_path, "MOFA-120,MOFA-128")
+    issues = [issue("MOFA-120", 1476), issue("MOFA-128", 1476)]
+    rc, out, jira = run_json(tmp_path, issues, ["--claims", str(claims), "--manifest", str(manifest)])
+    rows = {i["key"]: i["reason"] for i in read_json(out)["issues"]}
+    assert rows["MOFA-120"] == "partial_chain" and rows["MOFA-128"] != "ok" and jira.writes() == []
+    assert "ATTENTION MOFA-120" in capsys.readouterr().out
