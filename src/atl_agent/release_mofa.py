@@ -12,8 +12,11 @@ For each issue, in the clones of every repository:
     work), and is not patch-equivalent to a commit in origin/main (so a squash merge doesn't count), means a batch is
     still open: left. A reshaped commit whose change reached ADO under another sha is listed in `--superseded`
     (`<local sha> <ADO sha>` per line, each ADO sha checked to be in origin/main), never dropped by loosening the check;
-  - one ADO story is often several MOFA issues (commits carry only AB#): an issue whose AB# is shared is released only
-    when every issue that mirrors it is in Ready for Release or Released;
+  - a ticket with a line in `--claims` (`MOFA-118 <sha> ...`, kept by whoever pushes the batch; no Basita key ever
+    reaches ADO) is judged on its own claimed commits: each must be in origin/main (a claimed sha found nowhere leaves
+    it), and a sibling's claimed commits and the shared-AB# wait don't apply to it;
+  - otherwise one ADO story is often several MOFA issues (commits carry only AB#): an issue whose AB# is shared is
+    released only when every issue that mirrors it is in Ready for Release or Released;
   - otherwise it moves to Released, with a comment naming the repositories and commits.
 A `no-ado` issue with no ADO id (Basita-only work such as documentation, not shipped through ADO) with no commit at all
 is released like DFP's «no PR» case. It never moves an issue from another status, never an Epic, never an issue with the
@@ -22,6 +25,8 @@ fetch or a read failed: the clones are then not trustworthy, so nothing at all i
 
     python -m atl_agent.release_mofa --agent sherif --versions "MOFA 0.1,MOFA 0.2" [--dry-run] [--clones DIR]
         [--repos composer,frontend,mofa-governance-body-service] [--no-fetch] [--log FILE]
+
+It also refuses to run unless the playbook checkout it runs from contains commit c3911b2 (`--require-commit`).
 
 Run hourly by basita-ops jira-attention.sh, behind AUTO_RELEASE_MOFA in jira-agents.conf. The output and the log name
 issue keys, repo folder names and counts only, never a ticket summary, a branch name or git's own
@@ -53,6 +58,9 @@ NO_ADO_LABEL = "no-ado"
 DEFAULT_CLONES = "~/Code/mazeed/mofa"
 DEFAULT_REPOS = ("composer", "frontend", "mofa-governance-body-service")
 MAIN = "origin/main"
+# The playbook merge that made this rule reviewed (#86). The job runs only from a checkout that contains it (Yousef):
+# a stale or side-branch checkout could run an older rule with the job switched on.
+REQUIRED_COMMIT = "c3911b2"
 LOG_HEADING = "## Released automatically, MOFA (BASITA-208)"
 LOG_INTRO = (
     "Moved from Ready for Release to Released by `python -m atl_agent.release_mofa` (playbook), run by "
@@ -86,8 +94,16 @@ class MofaGit:
     only on other `origin/*` branches. Any git failure raises AtlError, so a partial read never releases anything."""
 
     def __init__(
-        self, base: str, repos: tuple, fetch: bool = True, run: Callable = subprocess.run, superseded: str = ""
+        self,
+        base: str,
+        repos: tuple,
+        fetch: bool = True,
+        run: Callable = subprocess.run,
+        superseded: str = "",
+        claims: str = "",
     ):
+        self.claims_file = claims
+        self.claims: dict[str, list[str]] = {}
         self.superseded_file = superseded
         self.superseded: dict[str, str] = {}
         self.base = Path(base).expanduser()
@@ -123,7 +139,69 @@ class MofaGit:
             self._main[repo] = self._records(self._git(repo, "log", MAIN, "--no-merges", f"--format=%H{_FS}%B{_RS}"))
             self._open[repo] = self._open_commits(repo)
         self._apply_superseded()
+        self._load_claims()
         self.loaded = True
+
+    def _load_claims(self) -> None:
+        """Per-ticket claims: `MOFA-118 <sha> [<sha> ...]` per line (7 to 40 hex chars, any clone). ADO commits carry
+        only AB#, never a Basita key, so a ticket that shares its AB# with others says here which commits are its own.
+        `--claims` is a file or a folder of `*.md` / `*.txt` files. Claims list ADO shas: the commits as they landed on
+        origin/main, not local cherry-pick shas. A `.md` file (a push-batch file) is read only through its fenced block
+        with the info string `claims`, which must be exactly one, and is skipped when it has none; a `.txt` file is
+        plain lines, `#` starts a comment. A malformed line is an error: the claims decide a release."""
+        if not self.claims_file:
+            return
+        base = Path(self.claims_file).expanduser()
+        try:
+            files = sorted(f for f in base.iterdir() if f.suffix in (".md", ".txt")) if base.is_dir() else [base]
+            texts = [f.read_text(encoding="utf-8") for f in files]
+        except OSError as error:
+            raise AtlError("the claims file could not be read") from error
+        for name, text in zip(files, texts, strict=True):
+            fenced = re.findall(r"^```claims[ \t]*\n(.*?)^```[ \t]*$", text, flags=re.DOTALL | re.MULTILINE)
+            if "```claims" in text and len(fenced) != 1:
+                raise AtlError("a claims file must hold exactly one claims block")
+            if name.suffix == ".md":
+                if fenced:  # a .md file (a push-batch file) is read only through its claims block, else skipped
+                    self._parse_claims(fenced[0])
+            else:
+                self._parse_claims(fenced[0] if fenced else text)
+
+    def _parse_claims(self, text: str) -> None:
+        for number, line in enumerate(text.splitlines(), 1):
+            fields = line.split("#", 1)[0].split()
+            if not fields:
+                continue
+            key, shas = fields[0].upper(), [f.lower() for f in fields[1:]]
+            valid = [bool(re.fullmatch(r"[0-9a-f]{7,40}", x)) for x in shas]
+            if not re.fullmatch(rf"{PROJECT}-\d+", key) or not shas or not all(valid):
+                raise AtlError(f"the claims file has a malformed line ({number})")
+            self.claims.setdefault(key, []).extend(shas)
+
+    def claimed_evidence(self, key: str) -> tuple[list[tuple[str, str]], list[tuple[str, str, str]], list[str]] | None:
+        """For a ticket with claims: (shipped, pending, missing). `shipped` are its claimed commits in origin/main;
+        `pending` its claimed commits only on another branch or local main; `missing` its claimed shas found nowhere
+        (not pushed, or mistyped). None when the ticket has no claims."""
+        self.load()
+        mine = self.claims.get(key)
+        if not mine:
+            return None
+        shipped, pending, found = [], [], set()
+        for r in self.repos:
+            for sha, _ in self._main[r]:
+                hit = [c for c in mine if sha.startswith(c)]
+                if hit:
+                    shipped.append((r, sha))
+                    found.update(hit)
+            for b, sha, _ in self._open[r]:
+                hit = [c for c in mine if sha.startswith(c)]
+                if hit:
+                    pending.append((r, b, sha))
+                    found.update(hit)
+        return shipped, pending, [c for c in mine if c not in found]
+
+    def claimed_by_others(self, key: str, sha: str) -> bool:
+        return any(sha.startswith(c) for other, shas in self.claims.items() if other != key for c in shas)
 
     def _apply_superseded(self) -> None:
         """Drop the pending commits listed as `<local sha> <ADO sha>` in the superseded file: a reshaped commit whose
@@ -184,14 +262,15 @@ class MofaGit:
         return out
 
     def evidence(self, key: str, ado: str) -> tuple[list[tuple[str, str]], list[tuple[str, str, str]]]:
-        """(repo, sha) of the commits in main that name the issue; (repo, branch, sha) of the ones still open."""
+        """(repo, sha) of the commits in main that name the issue; (repo, branch, sha) of the ones still open. Open
+        commits that another ticket has claimed don't count against this one."""
         self.load()
         shipped = [(r, sha) for r in self.repos for sha, msg in self._main[r] if names_issue(msg, key, ado)]
         seen: set = set()
         pending = []
         for r in self.repos:
             for b, sha, msg in self._open[r]:
-                if (r, sha) not in seen and names_issue(msg, key, ado):
+                if (r, sha) not in seen and names_issue(msg, key, ado) and not self.claimed_by_others(key, sha):
                     seen.add((r, sha))
                     pending.append((r, b, sha))
         return shipped, pending
@@ -285,11 +364,22 @@ def release_issues(
             lines.append(f"{key}: left, {held}")
             continue
         ado = ado_id(issue)
-        shared = shared_block(ado, key, group) if ado else ""
-        if shared:
-            lines.append(f"{key}: left, {shared}")
-            continue
-        shipped, pending = git.evidence(key, ado)
+        claimed = git.claimed_evidence(key)
+        if claimed is not None:
+            # Per ticket: its own claimed commits decide; a sibling's claimed commits don't block it. Unclaimed commits
+            # that name the AB# still do (they may be this ticket's).
+            shipped, pending, missing = claimed
+            _, others = git.evidence(key, ado)
+            pending = pending + [p for p in others if p not in pending]
+            if missing:
+                lines.append(f"{key}: left, {len(missing)} claimed commit(s) not found in the clones (not pushed?)")
+                continue
+        else:
+            shared = shared_block(ado, key, group) if ado else ""
+            if shared:
+                lines.append(f"{key}: left, {shared}")
+                continue
+            shipped, pending = git.evidence(key, ado)
         verdict, reason = decide(issue, shipped, pending)
         if verdict == "leave":
             lines.append(f"{key}: left, {reason}")
@@ -349,6 +439,19 @@ def append_log(path: str, rows: list[str]) -> None:
         handle.write("".join(f"{row}\n" for row in rows))
 
 
+def playbook_has(commit: str, run: Callable = subprocess.run, where: str = "") -> bool:
+    """Whether `commit` is an ancestor of HEAD in the playbook checkout this module runs from. False when it is not a
+    git checkout or the commit is unknown: the job then runs nothing."""
+    folder = where or str(Path(__file__).resolve().parent)
+    try:
+        done = run(
+            ["git", "-C", folder, "merge-base", "--is-ancestor", commit, "HEAD"], capture_output=True, timeout=60
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return done.returncode == 0
+
+
 def main(
     argv: list[str] | None = None,
     environ=None,
@@ -361,6 +464,16 @@ def main(
     parser.add_argument("--dry-run", action="store_true", help="read only: print what would move, write nothing")
     parser.add_argument("--clones", default=DEFAULT_CLONES, help="folder that holds the ADO clones")
     parser.add_argument("--repos", default=",".join(DEFAULT_REPOS), help="clone folder names, comma-separated")
+    parser.add_argument(
+        "--require-commit",
+        default=REQUIRED_COMMIT,
+        help="run only when this commit is an ancestor of the playbook checkout's HEAD (empty: no check)",
+    )
+    parser.add_argument(
+        "--claims",
+        default="",
+        help="file or folder of `MOFA-n <sha> ...` lines (or push-batch files with a claims block)",
+    )
     parser.add_argument(
         "--superseded", default="", help="file of `<local sha> <ADO sha>` lines: reshaped commits already in ADO main"
     )
@@ -377,6 +490,12 @@ def main(
     if not versions:
         print("atl-release-mofa: --versions is empty, nothing released", file=sys.stderr)
         return 2
+    if args.require_commit and not playbook_has(args.require_commit):
+        print(
+            f"atl-release-mofa: the playbook checkout does not contain {args.require_commit}, nothing read or released",
+            file=sys.stderr,
+        )
+        return 1
     try:
         agent = args.agent.lower()
         token = environ.get("ATL_TOKEN") or token_source(account_for(agent), "jira")
@@ -384,7 +503,9 @@ def main(
         client = AtlClient(
             agent, default_cloud_id(environ), token, environ.get("BASITA_AGENT_DOMAIN", "basitasolutions.com"), **kwargs
         )
-        reader = git or MofaGit(args.clones, repos, fetch=not args.no_fetch, superseded=args.superseded)
+        reader = git or MofaGit(
+            args.clones, repos, fetch=not args.no_fetch, superseded=args.superseded, claims=args.claims
+        )
         lines, moved, failed = release_issues(client, reader, args.dry_run, versions=versions)
     except AtlError as error:
         print(f"atl-release-mofa: {error}", file=sys.stderr)
