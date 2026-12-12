@@ -48,6 +48,7 @@ from pathlib import Path
 from .client import AtlClient, AtlError, account_for, default_cloud_id, keychain_token
 from .release import HOLD_LABEL, parse_versions, version_gate
 
+_UTC = datetime.timezone.utc  # noqa: UP017 - datetime.UTC is Python 3.11, and the CLI also runs on macOS's 3.9
 PROJECT = "MOFA"
 FROM, TO = "Ready for Release", "Released"
 JQL = f'project = {PROJECT} AND status = "{FROM}" AND issuetype != Epic'
@@ -158,7 +159,7 @@ class MofaGit:
             texts = [f.read_text(encoding="utf-8") for f in files]
         except OSError as error:
             raise AtlError("the claims file could not be read") from error
-        for name, text in zip(files, texts, strict=True):
+        for name, text in zip(files, texts):  # noqa: B905 - strict= is Python 3.10; the CLI also runs on macOS's 3.9
             fenced = re.findall(r"^```claims[ \t]*\n(.*?)^```[ \t]*$", text, flags=re.DOTALL | re.MULTILINE)
             if "```claims" in text and len(fenced) != 1:
                 raise AtlError("a claims file must hold exactly one claims block")
@@ -505,7 +506,7 @@ def verified_payload(
 ) -> dict:
     """The file n8n reads (schema 1): keys, verdicts, reason codes and counts only; no ticket text, no commit text. With
     the guard failed it carries no issues at all."""
-    when = (now or datetime.datetime.now(datetime.UTC)).astimezone(datetime.UTC)
+    when = (now or datetime.datetime.now(_UTC)).astimezone(_UTC)
     return {
         "schema": SCHEMA,
         "generated_at": when.strftime("%Y-%m-%dT%H:%M:%SZ"),
