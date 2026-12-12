@@ -5,7 +5,7 @@ Notable changes to the playbook, newest first. Each entry links to the pull requ
 ## Unreleased
 
 ### Added (MOFA release: chains across keys; refs BASITA-208)
-- `release_mofa --manifest release.manifest`: a key in a `chain|name|MOFA-a,MOFA-b|branch` line moves only when EVERY key of the chain is fully in ADO main; otherwise reason `partial_chain` and an `ATTENTION` line for each member. The manifest is read fresh each run; unreadable or a malformed chain line releases nothing. One squash sha claimed by several keys is fine.
+- `release_mofa --manifest release.manifest`: a key in a `chain|name|MOFA-a,MOFA-b|branch` line moves only when EVERY key of the chain is fully in ADO main through its CLAIMS (a member without claims is never complete: AB# ids are shared across keys); otherwise reason `partial_chain` and an `ATTENTION` line for each member. The manifest is read fresh each run; unreadable or a malformed chain line releases nothing. One squash sha claimed by several keys is fine.
 
 ### Changed (MOFA release: batch branches never count; partial chain = attention; refs BASITA-208)
 - Mazeed merges our `batch/<NN>-<date>` ADO branches into main later. Only ADO `origin/main` counts: a commit on a batch branch or an open PR never releases. A ticket with some commits in main and others still pending or missing gets reason `partial_chain` and an `ATTENTION` line, and does not move.

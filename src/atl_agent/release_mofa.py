@@ -391,7 +391,6 @@ def release_issues(
     for other in everything:
         if ado_id(other):
             group.setdefault(ado_id(other), []).append(other)
-    by_key = {i["key"]: i for i in everything}
 
     def member_state(member: str) -> tuple[int, bool]:
         """(commits in main, fully on main) for one key of a chain, through its CLAIMS only: AB# ids are shared across
