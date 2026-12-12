@@ -440,7 +440,7 @@ def test_a_claimed_commit_that_is_not_pushed_or_not_found_leaves_the_ticket(tmp_
     unpushed = local_commit(ado, "composer", "fix: mine (AB#1451)")
     for text, expect in (
         (f"MOFA-118 {unpushed[:10]}\n", "not in ADO main yet"),
-        ("MOFA-118 deadbeef\n", "claimed commit(s) not found"),
+        ("MOFA-118 deadbeef\n", "ATTENTION MOFA-118: left, 1 claimed commit(s) exist in no clone"),
     ):
         jira = FakeJira([issue("MOFA-118", 1451)])
         view = MofaGit(str(tmp_path), ("composer", "frontend"), claims=claims_file(tmp_path, text))
@@ -768,3 +768,22 @@ def test_a_chain_member_without_claims_is_not_complete_even_when_its_shared_ab_i
     rows = {i["key"]: i["reason"] for i in read_json(out)["issues"]}
     assert rows["MOFA-120"] == "partial_chain" and rows["MOFA-128"] != "ok" and jira.writes() == []
     assert "ATTENTION MOFA-120" in capsys.readouterr().out
+
+
+def test_a_claimed_sha_on_a_local_branch_only_is_unpushed_not_missing(tmp_path):
+    Ado(tmp_path)
+    work = tmp_path / "composer"
+    git(work, "checkout", "-q", "-b", "integration/history-supersedes", "main")
+    (work / "local-only.txt").write_text("x")
+    git(work, "add", "-A")
+    git(work, "commit", "-q", "-m", "feat: local branch work")
+    local = git(work, "rev-parse", "HEAD").strip()
+    git(work, "checkout", "-q", "main")
+    for text, reason in (
+        (f"MOFA-120 {local[:10]}\n", "pending_unpushed"),
+        ("MOFA-120 deadbeef12\n", "claimed_missing"),
+    ):
+        claims = claims_file(tmp_path, text)
+        rc, out, jira = run_json(tmp_path, [issue("MOFA-120", 1476)], ["--claims", str(claims)])
+        row = read_json(out)["issues"][0]
+        assert (row["verdict"], row["reason"]) == ("left", reason) and jira.writes() == []
