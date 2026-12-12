@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import json
 import os
 import re
 import subprocess
@@ -47,6 +48,7 @@ from pathlib import Path
 from .client import AtlClient, AtlError, account_for, default_cloud_id, keychain_token
 from .release import HOLD_LABEL, parse_versions, version_gate
 
+_UTC = datetime.timezone.utc  # noqa: UP017 - datetime.UTC is Python 3.11, and the CLI also runs on macOS's 3.9
 PROJECT = "MOFA"
 FROM, TO = "Ready for Release", "Released"
 JQL = f'project = {PROJECT} AND status = "{FROM}" AND issuetype != Epic'
@@ -157,7 +159,7 @@ class MofaGit:
             texts = [f.read_text(encoding="utf-8") for f in files]
         except OSError as error:
             raise AtlError("the claims file could not be read") from error
-        for name, text in zip(files, texts, strict=True):
+        for name, text in zip(files, texts):  # noqa: B905 - strict= is Python 3.10; the CLI also runs on macOS's 3.9
             fenced = re.findall(r"^```claims[ \t]*\n(.*?)^```[ \t]*$", text, flags=re.DOTALL | re.MULTILINE)
             if "```claims" in text and len(fenced) != 1:
                 raise AtlError("a claims file must hold exactly one claims block")
@@ -298,6 +300,15 @@ def shared_block(ado: str, key: str, group: dict[str, list[dict]]) -> str:
     return ""
 
 
+def gate_code(text: str) -> str:
+    """A short code for a version_gate() reason."""
+    if "no current versions" in text:
+        return "no_current_versions"
+    if "no Fix Version" in text:
+        return "no_fix_version"
+    return "planned_version"
+
+
 def comment_text(key: str, ado: str, shipped: list) -> str:
     head = f"Released automatically (BASITA-208): accepted ({FROM}) and "
     if not shipped:
@@ -326,9 +337,16 @@ def release_issues(
     dry_run: bool = False,
     issues: list[dict] | None = None,
     versions: frozenset[str] = frozenset(),
+    records: list[dict] | None = None,
 ) -> tuple[list[str], list[str], bool]:
     """Release what qualifies. Returns (one line per issue, the log rows of the moves, whether anything failed). The
-    lines carry keys and counts, no ticket text."""
+    lines carry keys and counts, no ticket text. `records`, when given, gets one {key, verdict, reason, shipped,
+    pending} per issue (reason is a short code), for the verified file read by n8n."""
+
+    def rec(key: str, verdict: str, reason: str, shipped: int = 0, pending: int = 0) -> None:
+        if records is not None:
+            records.append({"key": key, "verdict": verdict, "reason": reason, "shipped": shipped, "pending": pending})
+
     issues = client.jira_jql(JQL, limit=ISSUE_LIMIT)["issues"] if issues is None else issues
     lines: list[str] = []
     moved: list[str] = []
@@ -336,11 +354,15 @@ def release_issues(
     try:
         git.load()  # one fetch and read for the run; a failure leaves every issue
     except AtlError as error:
+        for i in issues:
+            rec(i["key"], "left", "clones_unreadable")
         return [f"{i['key']}: left, the ADO clones could not be read ({error})" for i in issues], [], True
     group: dict[str, list[dict]] = {}
     try:
         everything = client.jira_jql(ALL_JQL, limit=ALL_LIMIT)["issues"] if issues else []
     except AtlError as error:
+        for i in issues:
+            rec(i["key"], "left", "shared_ids_unreadable")
         return [f"{i['key']}: left, the shared ADO ids could not be read ({error})" for i in issues], [], True
     for other in everything:
         if ado_id(other):
@@ -349,19 +371,24 @@ def release_issues(
         key = issue["key"]
         if not key.startswith(f"{PROJECT}-"):
             lines.append(f"{key}: left, not a {PROJECT} issue")
+            rec(key, "left", "not_mofa")
             continue
         if issue.get("type") == "Epic":
             lines.append(f"{key}: left, an Epic is never released automatically")
+            rec(key, "left", "epic")
             continue
         if (issue.get("status") or "").lower() != FROM.lower():
             lines.append(f"{key}: left in {issue.get('status')}, only {FROM} moves")
+            rec(key, "left", "wrong_status")
             continue
         if HOLD_LABEL in (issue.get("labels") or []):
             lines.append(f"{key}: left, labelled {HOLD_LABEL}")
+            rec(key, "left", "release_hold")
             continue
         held = version_gate(list(issue.get("fix_versions") or []), versions)
         if held:
             lines.append(f"{key}: left, {held}")
+            rec(key, "left", gate_code(held))
             continue
         ado = ado_id(issue)
         claimed = git.claimed_evidence(key)
@@ -373,39 +400,48 @@ def release_issues(
             pending = pending + [p for p in others if p not in pending]
             if missing:
                 lines.append(f"{key}: left, {len(missing)} claimed commit(s) not found in the clones (not pushed?)")
+                rec(key, "left", "claimed_missing", len(shipped), len(pending))
                 continue
         else:
             shared = shared_block(ado, key, group) if ado else ""
             if shared:
                 lines.append(f"{key}: left, {shared}")
+                rec(key, "left", "shared_ab_wait")
                 continue
             shipped, pending = git.evidence(key, ado)
         verdict, reason = decide(issue, shipped, pending)
         if verdict == "leave":
             lines.append(f"{key}: left, {reason}")
+            rec(key, "left", "pending_unpushed" if pending else "no_commit", len(shipped), len(pending))
             continue
         shown = f"{len(shipped)} commit(s) in main" if shipped else "no commit"
         try:
             status, kind, fix_now, labels_now = _now_status(client, key)
         except AtlError as error:
             lines.append(f"{key}: left, could not read it again ({error})")
+            rec(key, "left", "reread_failed", len(shipped))
             failed = True
             continue
         if status.lower() != FROM.lower():
             lines.append(f"{key}: left, now in {status}")
+            rec(key, "left", "wrong_status", len(shipped))
             continue
         if kind == "Epic":
             lines.append(f"{key}: left, an Epic is never released automatically")
+            rec(key, "left", "epic", len(shipped))
             continue
         if HOLD_LABEL in labels_now:
             lines.append(f"{key}: left, labelled {HOLD_LABEL} (read again)")
+            rec(key, "left", "release_hold", len(shipped))
             continue
         held = version_gate(fix_now, versions)
         if held:
             lines.append(f"{key}: left, {held} (read again)")
+            rec(key, "left", gate_code(held), len(shipped))
             continue
         if dry_run:
             lines.append(f"{key}: would move {FROM} -> {TO} ({shown})")
+            rec(key, "release", "ok" if shipped else "no_ado_no_commit", len(shipped), 0)
             continue
         try:
             new_status = client.jira_close(key, TO)
@@ -452,6 +488,48 @@ def playbook_has(commit: str, run: Callable = subprocess.run, where: str = "") -
     return done.returncode == 0
 
 
+SCHEMA = 1
+
+
+def playbook_sha(where: str = "", run: Callable = subprocess.run) -> str:
+    """The full HEAD sha of the playbook checkout this module runs from, or ""."""
+    folder = where or str(Path(__file__).resolve().parent)
+    try:
+        done = run(["git", "-C", folder, "rev-parse", "HEAD"], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return done.stdout.strip() if done.returncode == 0 else ""
+
+
+def verified_payload(
+    records: list[dict], versions: frozenset[str], guard_ok: bool, sha: str, now: datetime.datetime | None = None
+) -> dict:
+    """The file n8n reads (schema 1): keys, verdicts, reason codes and counts only; no ticket text, no commit text. With
+    the guard failed it carries no issues at all."""
+    when = (now or datetime.datetime.now(_UTC)).astimezone(_UTC)
+    return {
+        "schema": SCHEMA,
+        "generated_at": when.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "playbook_sha": sha,
+        "guard_ok": bool(guard_ok),
+        "versions": sorted(versions),
+        "issues": sorted(records, key=lambda r: int(r["key"].split("-")[1])) if guard_ok else [],
+    }
+
+
+def write_verified(path: str, payload: dict) -> None:
+    """Atomically (temp file in the same folder, then rename) write the payload, readable by the owner's group."""
+    target = Path(path)
+    temp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    try:
+        temp.write_text(json.dumps(payload, indent=1) + "\n", encoding="utf-8")
+        temp.chmod(0o640)
+        os.replace(temp, target)
+    finally:
+        if temp.exists():
+            temp.unlink()
+
+
 def main(
     argv: list[str] | None = None,
     environ=None,
@@ -477,6 +555,11 @@ def main(
     parser.add_argument(
         "--superseded", default="", help="file of `<local sha> <ADO sha>` lines: reshaped commits already in ADO main"
     )
+    parser.add_argument(
+        "--json-out",
+        default="",
+        help="read only, never writes to Jira: write the verified file for n8n (schema 1) here, atomically",
+    )
     parser.add_argument("--no-fetch", action="store_true", help="skip `git fetch` (tests, or a fetch done just before)")
     parser.add_argument("--log", default="", help="append the moves to this Markdown file")
     parser.add_argument("--versions", required=True, help='the Fix Versions open now, e.g. "MOFA 0.1,MOFA 0.2"')
@@ -491,6 +574,8 @@ def main(
         print("atl-release-mofa: --versions is empty, nothing released", file=sys.stderr)
         return 2
     if args.require_commit and not playbook_has(args.require_commit):
+        if args.json_out:  # the file says so: n8n then refuses and posts one notice
+            write_verified(args.json_out, verified_payload([], versions, False, playbook_sha()))
         print(
             f"atl-release-mofa: the playbook checkout does not contain {args.require_commit}, nothing read or released",
             file=sys.stderr,
@@ -506,15 +591,21 @@ def main(
         reader = git or MofaGit(
             args.clones, repos, fetch=not args.no_fetch, superseded=args.superseded, claims=args.claims
         )
-        lines, moved, failed = release_issues(client, reader, args.dry_run, versions=versions)
+        records: list[dict] = []
+        lines, moved, failed = release_issues(
+            client, reader, args.dry_run or bool(args.json_out), versions=versions, records=records
+        )
     except AtlError as error:
         print(f"atl-release-mofa: {error}", file=sys.stderr)
         return 1
-    mode = "dry run, nothing written" if args.dry_run else f"{len(moved)} moved"
+    dry = args.dry_run or bool(args.json_out)
+    mode = "dry run, nothing written" if dry else f"{len(moved)} moved"
     print(f"atl-release-mofa: {len(lines)} {FROM} issue(s), {mode}")
     for line in lines:
         print(line)
-    if args.log and not args.dry_run:
+    if args.json_out and not failed:  # a failed read leaves the old file to go stale: n8n then refuses
+        write_verified(args.json_out, verified_payload(records, versions, True, playbook_sha()))
+    if args.log and not dry:
         try:
             append_log(args.log, moved)
         except OSError as error:
