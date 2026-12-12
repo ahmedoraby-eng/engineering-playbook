@@ -227,6 +227,22 @@ class MofaGit:
                     found.update(hit)
         return shipped, pending, [c for c in mine if c not in found]
 
+    def exists_locally(self, sha: str) -> bool:
+        """Read only: whether the clones hold this commit anywhere (a local branch, an unpushed commit), though ADO
+        does not have it yet. Tells «unpushed» from «does not exist» for a claimed sha."""
+        for repo in self.repos:
+            try:
+                done = self.run(
+                    ["git", "-C", str(self.base / repo), "cat-file", "-e", f"{sha}^{{commit}}"],
+                    capture_output=True,
+                    timeout=60,
+                )
+            except (OSError, subprocess.SubprocessError):
+                continue
+            if done.returncode == 0:
+                return True
+        return False
+
     def claimed_by_others(self, key: str, sha: str) -> bool:
         return any(sha.startswith(c) for other, shas in self.claims.items() if other != key for c in shas)
 
@@ -427,12 +443,21 @@ def release_issues(
             _, others = git.evidence(key, ado)
             pending = pending + [p for p in others if p not in pending]
             if missing:
-                part = "partial_chain" if shipped else "claimed_missing"
-                lines.append(
-                    f"{'ATTENTION ' if shipped else ''}{key}: left, {len(missing)} claimed commit(s) not found in the "
-                    f"clones (not pushed?){f', {len(shipped)} already in main' if shipped else ''}"
-                )
-                rec(key, "left", part, len(shipped), len(pending))
+                nowhere = [c for c in missing if not git.exists_locally(c)]
+                kept = f", {len(shipped)} already in main" if shipped else ""
+                if nowhere:
+                    lines.append(
+                        f"ATTENTION {key}: left, {len(nowhere)} claimed commit(s) exist in no clone (mistyped?){kept}"
+                    )
+                    rec(key, "left", "partial_chain" if shipped else "claimed_missing", len(shipped), len(pending))
+                elif shipped:
+                    lines.append(
+                        f"ATTENTION {key}: left, {len(missing)} claimed commit(s) local only, not pushed{kept}"
+                    )
+                    rec(key, "left", "partial_chain", len(shipped), len(pending))
+                else:
+                    lines.append(f"{key}: left, {len(missing)} claimed commit(s) local only, not pushed to ADO yet")
+                    rec(key, "left", "pending_unpushed", 0, len(missing))
                 continue
         else:
             if ado and any(i["key"] != key for i in group.get(ado, [])):

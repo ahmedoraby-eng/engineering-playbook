@@ -4,6 +4,9 @@ Notable changes to the playbook, newest first. Each entry links to the pull requ
 
 ## Unreleased
 
+### Changed (MOFA release: «unpushed» vs «does not exist» for a claimed sha; refs BASITA-208)
+- A claimed commit that is in no origin ref is looked up read-only in the local clones (`git cat-file -e`): present locally but not on ADO gives `pending_unpushed` (no attention line); in no clone gives `claimed_missing` with an `ATTENTION` line.
+
 ### Changed (MOFA release: a shared AB# without claims never releases; refs BASITA-208)
 - A key without claims whose AB# is shared with another MOFA issue is never released and gets `ATTENTION <key>: left, AB#<id> shared, no claims` (reason `shared_no_claims`). An unshared AB# works as before; a key with claims is judged on its claims only. This replaces the old «wait until every sibling is Ready for Release or Released» rule (`shared_ab_wait`).
 
