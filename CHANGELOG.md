@@ -4,6 +4,9 @@ Notable changes to the playbook, newest first. Each entry links to the pull requ
 
 ## Unreleased
 
+### Added (MOFA release verified file for n8n; refs BASITA-208, Ahmed approved the hybrid plan 12/12/2026)
+- `release_mofa --json-out PATH`: read only (never writes to Jira, forces the dry-run path) and writes the verified file schema 1 atomically (temp + rename, mode 0640): `schema`, `generated_at` (UTC), `playbook_sha`, `guard_ok`, `versions`, and per issue `key`, `verdict` (`release`/`left`), a short `reason` code (`ok`, `pending_unpushed`, `claimed_missing`, `shared_ab_wait`, `no_commit`, `no_ado_no_commit`, `planned_version`, `release_hold`, `wrong_status`, ...) and `shipped`/`pending` counts. No ticket text, no commit text. With the checkout guard failed it writes `guard_ok: false` with no issues and exits 1; a failed fetch or read writes nothing, so the old file goes stale and n8n refuses.
+
 ### Added (MOFA release, per-ticket claims and checkout guard; follow-up to #86, refs BASITA-208)
 - `release_mofa --claims FILE_OR_FOLDER` (`MOFA-n <sha> ...` lines, or Malek's push-batch files: exactly one fenced `claims` block each): a ticket with claims is judged on its own claimed commits (each must be in origin/main, a claimed sha found nowhere leaves it); a sibling's claimed commits and the shared-AB# wait no longer apply to it; unclaimed commits naming the AB# still block. A malformed line fails closed. No Basita key ever goes into an ADO commit.
 - The job runs only from a playbook checkout that contains c3911b2 (`--require-commit`, empty to skip): otherwise it reads and releases nothing and exits 1.

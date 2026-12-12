@@ -546,3 +546,92 @@ def test_in_a_folder_a_md_file_without_a_claims_block_is_skipped_and_a_txt_file_
     view = MofaGit(str(tmp_path), ("composer", "frontend"), claims=str(folder))
     view.load()
     assert view.claims == {"MOFA-118": [full]}
+
+
+# ---------- the verified file for n8n (schema 1) ----------
+
+
+def read_json(path):
+    return json.loads(path.read_text())
+
+
+def run_json(tmp_path, issues, extra=(), env_token=True):
+    ado_issues = issues
+    jira = FakeJira(ado_issues)
+    out = tmp_path / "in" / "verified-mofa.json"
+    out.parent.mkdir(exist_ok=True)
+    argv = ["--agent", "sherif", "--versions", "MOFA 0.2", "--clones", str(tmp_path), "--repos", "composer,frontend"]
+    argv += ["--no-fetch", "--require-commit", "", "--json-out", str(out), *extra]
+    rc = main(argv, environ={"ATL_TOKEN": TOKEN, "ATL_CLOUD_ID": CLOUD}, transport=jira)
+    return rc, out, jira
+
+
+def test_json_out_writes_keys_verdicts_codes_and_counts_only_and_never_writes_to_jira(tmp_path):
+    ado = Ado(tmp_path)
+    ado.commit("composer", "feat: secret commit text (AB#1232)")
+    rc, out, jira = run_json(
+        tmp_path, [issue("MOFA-21", 1232), issue("MOFA-22", 9999), issue("MOFA-23", 1, fixes=("MOFA 9",))]
+    )
+    data = read_json(out)
+    assert rc == 0 and jira.writes() == []
+    assert data["schema"] == 1 and data["guard_ok"] is True and data["versions"] == ["MOFA 0.2"]
+    assert data["generated_at"].endswith("Z") and data["playbook_sha"] != ""
+    assert data["issues"] == [
+        {"key": "MOFA-21", "verdict": "release", "reason": "ok", "shipped": 1, "pending": 0},
+        {"key": "MOFA-22", "verdict": "left", "reason": "no_commit", "shipped": 0, "pending": 0},
+        {"key": "MOFA-23", "verdict": "left", "reason": "planned_version", "shipped": 0, "pending": 0},
+    ]
+    text = out.read_text()
+    assert "secret commit text" not in text and "text" not in {k for i in data["issues"] for k in i}
+    assert oct(out.stat().st_mode & 0o777) == "0o640"
+
+
+def test_json_out_reason_codes_for_pending_shared_and_missing_claims(tmp_path):
+    ado = Ado(tmp_path)
+    ado.commit("composer", "fix: a (AB#910)")
+    local_commit(ado, "composer", "feat: b (AB#1461)")
+    issues = [
+        issue("MOFA-17", 910),
+        issue("MOFA-110", 910, status="In Development"),
+        issue("MOFA-30", 1461),
+    ]
+    rc, out, _ = run_json(tmp_path, issues)
+    reasons = {i["key"]: (i["verdict"], i["reason"]) for i in read_json(out)["issues"]}
+    assert reasons["MOFA-17"] == ("left", "shared_ab_wait")
+    assert reasons["MOFA-30"] == ("left", "pending_unpushed")  # AB#1461 is only on local main
+    claims = tmp_path / "claims.txt"
+    claims.write_text("MOFA-17 deadbeef1\n")
+    _, out2, _ = run_json(tmp_path, issues, ["--claims", str(claims)])
+    assert {i["key"]: i["reason"] for i in read_json(out2)["issues"]}["MOFA-17"] == "claimed_missing"
+
+
+def test_json_out_with_the_guard_failed_has_guard_ok_false_and_no_issues(tmp_path):
+    Ado(tmp_path)
+    out = tmp_path / "verified.json"
+    argv = ["--agent", "sherif", "--versions", "MOFA 0.2", "--clones", str(tmp_path), "--require-commit", "0000000"]
+    jira = FakeJira([issue("MOFA-21", 1232)])
+    rc = main(argv + ["--json-out", str(out)], environ={"ATL_TOKEN": TOKEN, "ATL_CLOUD_ID": CLOUD}, transport=jira)
+    data = read_json(out)
+    assert rc == 1 and data["guard_ok"] is False and data["issues"] == [] and jira.calls == []
+
+
+def test_json_out_empty_when_nothing_is_ready_and_old_file_kept_on_a_failed_read(tmp_path):
+    ado = Ado(tmp_path)
+    rc, out, _ = run_json(tmp_path, [])
+    assert rc == 0 and read_json(out)["issues"] == []
+    before = out.read_text()
+    git(tmp_path / "composer", "remote", "set-url", "origin", str(tmp_path / "nowhere.git"))
+    argv = ["--agent", "sherif", "--versions", "MOFA 0.2", "--clones", str(tmp_path), "--repos", "composer,frontend"]
+    argv += ["--require-commit", "", "--json-out", str(out)]
+    jira = FakeJira([issue("MOFA-21", 1232)])
+    rc = main(argv, environ={"ATL_TOKEN": TOKEN, "ATL_CLOUD_ID": CLOUD}, transport=jira)
+    assert rc == 1 and out.read_text() == before and ado  # a failed fetch writes nothing: the old file goes stale
+
+
+def test_write_verified_is_atomic_and_leaves_no_temp_file(tmp_path):
+    from atl_agent.release_mofa import verified_payload, write_verified
+
+    path = tmp_path / "v.json"
+    write_verified(str(path), verified_payload([], frozenset({"MOFA 0.2"}), True, "abc"))
+    assert [p.name for p in tmp_path.iterdir()] == ["v.json"]
+    assert read_json(path)["playbook_sha"] == "abc"
