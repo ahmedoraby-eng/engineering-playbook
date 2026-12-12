@@ -332,7 +332,7 @@ def test_unpushed_commit_on_local_main_keeps_the_issue(tmp_path):
     ado.commit("composer", "feat: a (AB#1461)")
     local_commit(ado, "composer", "feat: b (AB#1461)")  # AB#1461 is partly in ADO main, partly local
     jira, lines, _, _ = run(ado, [issue("MOFA-21", 1461)])
-    assert jira.writes() == [] and lines == ["MOFA-21: left, 1 commit(s) not in ADO main yet (composer)"]
+    assert jira.writes() == [] and lines == ["ATTENTION MOFA-21: left, 1 commit(s) not in ADO main yet (composer)"]
 
 
 def test_superseded_list_clears_a_reshaped_commit_only_when_its_ado_copy_is_in_main(tmp_path):
@@ -635,3 +635,46 @@ def test_write_verified_is_atomic_and_leaves_no_temp_file(tmp_path):
     write_verified(str(path), verified_payload([], frozenset({"MOFA 0.2"}), True, "abc"))
     assert [p.name for p in tmp_path.iterdir()] == ["v.json"]
     assert read_json(path)["playbook_sha"] == "abc"
+
+
+# --- Mazeed merges our batch/<NN>-<date> branches into ADO main later: only main counts, a partial chain waits ---
+
+
+def test_a_commit_only_on_a_batch_branch_never_releases(tmp_path):
+    ado = Ado(tmp_path)
+    ado.commit("composer", "feat: a (AB#2001)", branch="batch/01-2026-12-12")
+    rc, out, jira = run_json(tmp_path, [issue("MOFA-40", 2001)])
+    row = read_json(out)["issues"][0]
+    assert (row["verdict"], row["reason"], row["shipped"], row["pending"]) == ("left", "pending_unpushed", 0, 1)
+    assert jira.writes() == []
+
+
+def test_a_partial_chain_waits_with_an_attention_line(tmp_path, capsys):
+    ado = Ado(tmp_path)
+    ado.commit("composer", "feat: part 1 (MOFA-41)")  # already in ADO main
+    ado.commit("frontend", "feat: part 2 (MOFA-41)", branch="batch/02-2026-12-12")  # still on a batch branch
+    rc, out, jira = run_json(tmp_path, [issue("MOFA-41")])
+    row = read_json(out)["issues"][0]
+    assert (row["verdict"], row["reason"], row["shipped"], row["pending"]) == ("left", "partial_chain", 1, 1)
+    assert "ATTENTION MOFA-41" in capsys.readouterr().out and jira.writes() == []
+
+
+def test_a_claimed_chain_with_a_missing_member_is_partial_and_fails_closed(tmp_path):
+    ado = Ado(tmp_path)
+    ado.commit("composer", "feat: part 1")
+    first = sha_of(tmp_path / "composer")
+    claims = tmp_path / "claims.txt"
+    claims.write_text(f"MOFA-42 {first[:10]} deadbeef12\n")
+    rc, out, jira = run_json(tmp_path, [issue("MOFA-42", 2002)], ["--claims", str(claims)])
+    row = read_json(out)["issues"][0]
+    assert (row["verdict"], row["reason"], row["shipped"]) == ("left", "partial_chain", 1)
+    assert jira.writes() == []
+
+
+def test_the_whole_chain_in_ado_main_releases_after_the_batch_is_merged(tmp_path):
+    ado = Ado(tmp_path)
+    ado.commit("composer", "feat: part 1 (MOFA-43)")
+    ado.commit("frontend", "feat: part 2 (MOFA-43)")
+    rc, out, _ = run_json(tmp_path, [issue("MOFA-43")])
+    row = read_json(out)["issues"][0]
+    assert (row["verdict"], row["reason"], row["shipped"], row["pending"]) == ("release", "ok", 2, 0)
