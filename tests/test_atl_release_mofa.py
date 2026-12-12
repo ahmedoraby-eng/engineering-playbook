@@ -304,7 +304,9 @@ def test_main_dry_run_and_refusals(tmp_path, capsys):
     ado = Ado(tmp_path)
     ado.commit("composer", "feat: a (AB#1232)")
     jira = FakeJira([issue("MOFA-21", 1232)])
+    # no dependence on the checkout's git history (CI is a shallow merge commit): the guard is off here, tested apart
     argv = ["--agent", "sherif", "--versions", "MOFA 0.2", "--clones", str(tmp_path), "--repos", "composer,frontend"]
+    argv += ["--require-commit", ""]
     assert main(argv + ["--dry-run"], environ={"ATL_TOKEN": TOKEN, "ATL_CLOUD_ID": CLOUD}, transport=jira) == 0
     out = capsys.readouterr().out
     assert "MOFA-21: would move" in out and jira.writes() == []
