@@ -145,9 +145,10 @@ class MofaGit:
     def _load_claims(self) -> None:
         """Per-ticket claims: `MOFA-118 <sha> [<sha> ...]` per line (7 to 40 hex chars, any clone). ADO commits carry
         only AB#, never a Basita key, so a ticket that shares its AB# with others says here which commits are its own.
-        `--claims` is a file or a folder of `*.md` / `*.txt` files. A file holding a fenced block with the info string
-        `claims` (Malek's push-batch files) is read from that block, and must hold exactly one; any other file is plain
-        lines, `#` starts a comment. A malformed line is an error: the claims decide a release."""
+        `--claims` is a file or a folder of `*.md` / `*.txt` files. Claims list ADO shas: the commits as they landed on
+        origin/main, not local cherry-pick shas. A `.md` file (a push-batch file) is read only through its fenced block
+        with the info string `claims`, which must be exactly one, and is skipped when it has none; a `.txt` file is
+        plain lines, `#` starts a comment. A malformed line is an error: the claims decide a release."""
         if not self.claims_file:
             return
         base = Path(self.claims_file).expanduser()
@@ -156,11 +157,15 @@ class MofaGit:
             texts = [f.read_text(encoding="utf-8") for f in files]
         except OSError as error:
             raise AtlError("the claims file could not be read") from error
-        for text in texts:
+        for name, text in zip(files, texts, strict=True):
             fenced = re.findall(r"^```claims[ \t]*\n(.*?)^```[ \t]*$", text, flags=re.DOTALL | re.MULTILINE)
             if "```claims" in text and len(fenced) != 1:
                 raise AtlError("a claims file must hold exactly one claims block")
-            self._parse_claims(fenced[0] if fenced else text)
+            if name.suffix == ".md":
+                if fenced:  # a .md file (a push-batch file) is read only through its claims block, else skipped
+                    self._parse_claims(fenced[0])
+            else:
+                self._parse_claims(fenced[0] if fenced else text)
 
     def _parse_claims(self, text: str) -> None:
         for number, line in enumerate(text.splitlines(), 1):

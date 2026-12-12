@@ -531,3 +531,16 @@ def test_a_batch_file_with_two_blocks_an_open_block_or_a_bad_line_fails_closed(t
     view = MofaGit(str(tmp_path), ("composer",), claims=str(path))
     with pytest.raises(AtlError):
         view.load()
+
+
+def test_in_a_folder_a_md_file_without_a_claims_block_is_skipped_and_a_txt_file_is_plain(tmp_path):
+    ado = Ado(tmp_path)
+    ado.commit("composer", "fix: small defect (AB#1451)")
+    full = sha_of(tmp_path / "composer")
+    folder = tmp_path / "claims"
+    folder.mkdir()
+    (folder / "README.md").write_text("Notes. MOFA-1 is not a claim, and neither is this line: not a sha\n")
+    (folder / "extra.txt").write_text(f"MOFA-118 {full}  # plain line\n")
+    view = MofaGit(str(tmp_path), ("composer", "frontend"), claims=str(folder))
+    view.load()
+    assert view.claims == {"MOFA-118": [full]}
