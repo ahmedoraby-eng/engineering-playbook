@@ -399,8 +399,12 @@ def release_issues(
             _, others = git.evidence(key, ado)
             pending = pending + [p for p in others if p not in pending]
             if missing:
-                lines.append(f"{key}: left, {len(missing)} claimed commit(s) not found in the clones (not pushed?)")
-                rec(key, "left", "claimed_missing", len(shipped), len(pending))
+                part = "partial_chain" if shipped else "claimed_missing"
+                lines.append(
+                    f"{'ATTENTION ' if shipped else ''}{key}: left, {len(missing)} claimed commit(s) not found in the "
+                    f"clones (not pushed?){f', {len(shipped)} already in main' if shipped else ''}"
+                )
+                rec(key, "left", part, len(shipped), len(pending))
                 continue
         else:
             shared = shared_block(ado, key, group) if ado else ""
@@ -411,8 +415,10 @@ def release_issues(
             shipped, pending = git.evidence(key, ado)
         verdict, reason = decide(issue, shipped, pending)
         if verdict == "leave":
-            lines.append(f"{key}: left, {reason}")
-            rec(key, "left", "pending_unpushed" if pending else "no_commit", len(shipped), len(pending))
+            partial = bool(pending and shipped)
+            lines.append(f"{'ATTENTION ' if partial else ''}{key}: left, {reason}")
+            code = "partial_chain" if partial else ("pending_unpushed" if pending else "no_commit")
+            rec(key, "left", code, len(shipped), len(pending))
             continue
         shown = f"{len(shipped)} commit(s) in main" if shipped else "no commit"
         try:
