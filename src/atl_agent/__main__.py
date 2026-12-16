@@ -9,6 +9,7 @@
     atl <agent> jira-wontdo BASITA-1 --why "reason" [--ahmed "his words, verbatim"]
     atl <agent> jira-ready BASITA-1 ["text"]
     atl adam jira-return DFP-1 "reason"
+    atl <adam|talia> jira-reopen DFP-1 --to "In Development" --why "reason" [--dry-run]
     atl salma jira-dismiss DFP-1 --reason "Not a Bug" ["text"]
     atl <agent> jira-edit DFP-1 [--add-label L] [--remove-label L] [--set-labels "a,b"] [--assignee <name|none>]
         [--description "text"] [--priority High] [--fix-version V] [--remove-fix-version V] [--set-fix-versions "a,b"]
@@ -41,6 +42,10 @@ also applies jira-done's ownership rules and `needs-ahmed`. It posts a signed co
 merged PRs), then moves the issue to the status "Won't Do" when its workflow has one. Until then (BASITA and ELB have
 none) it moves the issue to Done and adds the label `wont-do`, saying so in the comment. It removes no label and
 deletes nothing.
+`jira-reopen <KEY> --to "<status>" --why "reason" [--dry-run]` (BASITA-273) moves a DFP or MOFA issue back from
+Released or Ready for Release to an earlier status, for Adam and Talia only. It adds the label `release-hold` first, so
+no auto-release job releases it again, posts the reason as a signed comment, then moves it. The label stays until
+someone removes it with jira-edit. --dry-run makes every check and writes nothing.
 `jira-create <PROJECT> <Story|Task|Bug|Sub-task|Epic> "summary" "description"` creates an issue, signed in its
 description and unassigned unless --assignee says otherwise.
 `jira-edit <KEY>` changes the fields named by its options in one request, as the agent's own user (BASITA-169):
@@ -109,6 +114,7 @@ from pathlib import Path
 from .client import (
     CLOSE_REASONS,
     ISSUE_KEY,
+    RELEASE_HOLD_LABEL,
     SEND_BACK_AGENTS,
     WONT_DO_LABEL,
     AtlClient,
@@ -150,6 +156,7 @@ def main(argv: list[str] | None = None, token_source=keychain_token, transport=N
             "jira-create",
             "jira-return",
             "jira-dismiss",
+            "jira-reopen",
             "jira-edit",
             "jira-link",
             "confluence-get",
@@ -203,8 +210,11 @@ def main(argv: list[str] | None = None, token_source=keychain_token, transport=N
         "--why",
         dest="done_why",
         default="",
-        help="jira-done: what was delivered; jira-wontdo: why it is cancelled (or - for stdin)",
+        help="jira-done: what was delivered; jira-wontdo: why it is cancelled; jira-reopen: why it goes back "
+        "(or - for stdin)",
     )
+    parser.add_argument("--to", default="", help="jira-reopen: the earlier status the issue goes back to")
+    parser.add_argument("--dry-run", action="store_true", help="jira-reopen: check everything, write nothing")
     parser.add_argument("--ahmed", default="", help="jira-wontdo: Ahmed's words when he cancelled the issue, verbatim")
     parser.add_argument(
         "--out",
@@ -261,8 +271,12 @@ def main(argv: list[str] | None = None, token_source=keychain_token, transport=N
             file=sys.stderr,
         )
         return 2
-    if args.command not in ("jira-done", "jira-wontdo") and args.done_why:
-        print(f"atl: --why is for jira-done and jira-wontdo, not {args.command}", file=sys.stderr)
+    if args.command not in ("jira-done", "jira-wontdo", "jira-reopen") and args.done_why:
+        print(f"atl: --why is for jira-done, jira-wontdo and jira-reopen, not {args.command}", file=sys.stderr)
+        return 2
+    if args.command != "jira-reopen" and (args.to or args.dry_run):
+        # --dry-run above all: another command would ignore it and write.
+        print(f"atl: --to and --dry-run are for jira-reopen, not {args.command}", file=sys.stderr)
         return 2
     if args.command != "jira-wontdo" and args.ahmed:
         print(f"atl: --ahmed is for jira-wontdo, not {args.command}", file=sys.stderr)
@@ -310,6 +324,8 @@ def main(argv: list[str] | None = None, token_source=keychain_token, transport=N
         return _edit_or_link(args, token_source, transport)
     if args.command in ("jira-done", "jira-wontdo"):
         return _done(args, token_source, transport, pr_source)
+    if args.command == "jira-reopen":
+        return _reopen(args, token_source, transport)
 
     if args.command in READS:
         if args.storage and args.command != "confluence-get":
@@ -670,6 +686,29 @@ def _done(args, token_source, transport, pr_source) -> int:
         status, merged = client.jira_done(args.target, why, pr_source)
         prs = f", {len(merged)} merged PR(s)" if merged else ", no PR"
         print(f"{args.target} -> {status}{prs}, by {client.display}")
+    except AtlError as error:
+        print(f"atl: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def _reopen(args, token_source, transport) -> int:
+    """jira-reopen (BASITA-273): back from Released or Ready for Release to an earlier status."""
+    others = (args.mention, args.reason, args.title, args.parent, args.label, args.assignee, args.link, args.storage)
+    if args.text or args.why or args.description or any(others):
+        print('atl: jira-reopen takes the issue key, --to "status", --why "reason" and --dry-run only', file=sys.stderr)
+        return 2
+    why = sys.stdin.read() if args.done_why == "-" else args.done_why
+    if not args.to.strip() or not why.strip():
+        print('atl: jira-reopen needs --to "status" and --why "reason"', file=sys.stderr)
+        return 2
+    try:
+        client = _client(args, token_source, transport)
+        was, now = client.jira_reopen(args.target, args.to, why, args.dry_run)
+        if args.dry_run:
+            print(f"{args.target}: would move {was} -> {now}, labelled {RELEASE_HOLD_LABEL} (dry run, nothing written)")
+        else:
+            print(f"{args.target}: {was} -> {now}, labelled {RELEASE_HOLD_LABEL}, by {client.display}")
     except AtlError as error:
         print(f"atl: {error}", file=sys.stderr)
         return 1

@@ -4,6 +4,9 @@ Notable changes to the playbook, newest first. Each entry links to the pull requ
 
 ## Unreleased
 
+### Added (a reopen step; BASITA-273, Ahmed 16/12/2026)
+- `atl <adam|talia> jira-reopen <KEY> --to "<status>" --why "reason" [--dry-run]` moves a DFP or MOFA issue back from `Released` or `Ready for Release` to an earlier status; until now no command left either one. It adds `release-hold` before the move, so neither auto-release job nor the n8n release workflow releases the issue again, posts the reason as a signed comment, then moves it. The label stays until someone removes it (`jira-edit --remove-label release-hold`). Refused before any write: any other agent, project, source or target status, an Epic, an empty reason, a move the workflow doesn't offer. `--dry-run` makes every check and writes nothing, and is refused on every other command. A merge that says `Closes DFP-n` does not read the label: it still moves an issue from `Ready for Release` to `Released`.
+
 ### Added (MOFA release verified file for n8n; refs BASITA-208, Ahmed approved the hybrid plan 12/12/2026)
 - `release_mofa --json-out PATH`: read only (never writes to Jira, forces the dry-run path) and writes the verified file schema 1 atomically (temp + rename, mode 0640): `schema`, `generated_at` (UTC), `playbook_sha`, `guard_ok`, `versions`, and per issue `key`, `verdict` (`release`/`left`), a short `reason` code (`ok`, `pending_unpushed`, `claimed_missing`, `shared_ab_wait`, `no_commit`, `no_ado_no_commit`, `planned_version`, `release_hold`, `wrong_status`, ...) and `shipped`/`pending` counts. No ticket text, no commit text. With the checkout guard failed it writes `guard_ok: false` with no issues and exits 1; a failed fetch or read writes nothing, so the old file goes stale and n8n refuses.
 
