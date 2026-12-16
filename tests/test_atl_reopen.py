@@ -23,7 +23,12 @@ def moves(*names):
 
 
 def released(**kw):
-    return issue(status=kw.pop("status", "Released"), category="done", kind=kw.pop("kind", "Story"), **kw)
+    versions = kw.pop("versions", [{"name": "V1", "released": False}])
+    parent = kw.pop("parent", None)
+    code, body = issue(status=kw.pop("status", "Released"), category="done", kind=kw.pop("kind", "Story"), **kw)
+    data = json.loads(body)
+    data["fields"].update(fixVersions=versions, parent={"key": parent} if parent else None)
+    return code, json.dumps(data)
 
 
 def happy(**kw):
@@ -64,7 +69,7 @@ def test_holds_then_comments_then_moves(agent, key):
 
 @pytest.mark.parametrize("to", REOPEN_LANES[:-1])
 def test_released_goes_back_to_every_earlier_status(to):
-    assert client(happy(), "adam").jira_reopen("MOFA-7", to.upper(), WHY) == ("Released", to)
+    assert client(happy(), "adam").jira_reopen("DFP-7", to.upper(), WHY) == ("Released", to)
 
 
 def test_ready_for_release_goes_back_too():
@@ -208,7 +213,7 @@ def test_the_release_job_would_release_this_issue_without_the_label():
 
 
 @pytest.mark.parametrize("start", ["Released", "Ready for Release"])
-@pytest.mark.parametrize("to", ["In Development", "Refinement"])
+@pytest.mark.parametrize("to", ["In Development", "Ready for Testing"])
 def test_the_release_job_never_puts_a_reopened_issue_back(start, to):
     board = Board(start)
     client(board, "adam").jira_reopen("MOFA-7", to, WHY)
@@ -223,7 +228,7 @@ def test_the_release_job_never_puts_a_reopened_issue_back(start, to):
 
 def test_the_assignee_and_both_labels_go_in_one_request_before_the_move():
     transport = happy()
-    client(transport, "adam").jira_reopen("MOFA-7", "Refinement", WHY, assignee="none", agent_hold=True)
+    client(transport, "adam").jira_reopen("DFP-7", "Refinement", WHY, assignee="none", agent_hold=True)
     sent = writes(transport)
     assert [w[0] for w in sent] == ["PUT", "POST", "POST"]
     assert sent[0][2] == {
@@ -246,12 +251,52 @@ def test_a_name_assigns_and_agent_hold_is_not_added_where_nothing_starts():
 def test_a_wrong_assignee_is_refused_before_any_call(agent, who, text):
     transport = FakeTransport()
     with pytest.raises(AtlError, match=text):
-        client(transport, agent).jira_reopen("MOFA-7", "Refinement", WHY, assignee=who)
+        client(transport, agent).jira_reopen("DFP-7", "Refinement", WHY, assignee=who)
     assert transport.calls == []
 
 
 def test_queued_statuses_are_lanes():
     assert set(REOPEN_QUEUED) < set(REOPEN_LANES) and "In Development" not in REOPEN_QUEUED
+
+
+# ---------- the Fix Version, and MOFA's Refinement ----------
+
+NO_VERSION = [[], [{"name": "V0", "released": True}]]
+
+
+@pytest.mark.parametrize("versions", NO_VERSION)
+@pytest.mark.parametrize("to", ["Ready for Development", "In Development"])
+@pytest.mark.parametrize("dry", [False, True])
+def test_development_needs_an_unreleased_fix_version(to, versions, dry):
+    transport = FakeTransport(released(versions=versions), moves())
+    with pytest.raises(AtlError, match=f"no unreleased Fix Version.*goes to {to}"):
+        client(transport, "adam").jira_reopen("DFP-7", to, WHY, dry_run=dry)
+    assert writes(transport) == []
+
+
+def test_a_subtask_uses_its_parents_fix_version():
+    parent = (200, json.dumps({"fields": {"fixVersions": [{"name": "V1", "released": False}]}}))
+    ok = FakeTransport(
+        released(kind="Subtask", versions=[], parent="DFP-1"), parent, moves(), LABELLED, COMMENTED, MOVED
+    )
+    assert client(ok, "adam").jira_reopen("DFP-7", "In Development", WHY)[1] == "In Development"
+    none = (200, json.dumps({"fields": {"fixVersions": []}}))
+    refused(FakeTransport(released(kind="Subtask", versions=[], parent="DFP-1"), none), "its parent DFP-1 has no")
+
+
+def test_other_targets_only_get_a_note(capsys):
+    transport = FakeTransport(released(versions=[], labels=["agent-picked"]), moves())
+    assert run(transport, "jira-reopen", "DFP-7", "--to", "In Testing", "--why", WHY, "--dry-run") == 0
+    out = capsys.readouterr().out
+    assert "; note: no unreleased Fix Version; note: still labelled agent-picked" in out
+
+
+def test_mofa_never_goes_back_to_refinement(tmp_path, capsys):
+    transport = FakeTransport()
+    refused(transport, "never goes back to Refinement", to="refinement")
+    text = f"{HEAD}| MOFA-7 | Released | refinement | none | x |\n"
+    assert listed(tmp_path, transport, "--dry-run", text=text) == 1
+    assert transport.calls == [] and "never goes back to Refinement" in capsys.readouterr().err
 
 
 # ---------- the list ----------
@@ -347,7 +392,22 @@ def test_only_adam_and_talia_run_a_list(tmp_path, capsys):
     transport = FakeTransport()
     text = f"{HEAD}| DFP-1 | Released | Refinement | keep | x |\n"
     assert listed(tmp_path, transport, text=text, agent="basel") == 1
-    assert transport.calls == [] and "is for Adam or Talia, not Basel" in capsys.readouterr().out
+    assert transport.calls == [] and "is for Adam or Talia, not Basel" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("dry", [(), ("--dry-run",)])
+def test_a_list_talia_may_not_fully_run_is_refused_whole(tmp_path, capsys, dry):
+    """Only its last row names an assignee: the rows before it are not moved either."""
+    transport = FakeTransport()
+    text = f"{HEAD}| DFP-1 | Released | In Testing | keep | x |\n| DFP-2 | Released | In Testing | none | y |\n"
+    assert listed(tmp_path, transport, *dry, text=text, agent="talia") == 1
+    assert transport.calls == [] and "does not assign" in capsys.readouterr().err
+
+
+def test_talia_runs_a_list_that_assigns_nobody(tmp_path, capsys):
+    text = f"{HEAD}| DFP-1 | Released | In Testing | keep | x |\n"
+    assert listed(tmp_path, happy(), text=text, agent="talia") == 0
+    assert "1 moved" in capsys.readouterr().out
 
 
 def test_a_missing_list_file_is_an_error(capsys):
@@ -376,7 +436,7 @@ def test_dry_run_checks_everything_and_writes_nothing(capsys):
 
 def test_dry_run_still_refuses(capsys):
     transport = FakeTransport(released(status="In Testing"))
-    assert run(transport, "jira-reopen", "MOFA-7", "--to", "Refinement", "--why", WHY, "--dry-run") == 1
+    assert run(transport, "jira-reopen", "DFP-7", "--to", "Refinement", "--why", WHY, "--dry-run") == 1
     assert "only leaves" in capsys.readouterr().err
 
 

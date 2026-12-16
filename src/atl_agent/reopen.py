@@ -8,7 +8,7 @@ The file is Markdown: any text, plus one or more tables with exactly these colum
 
 Ticket is the full key. From is the status the ticket had when the list was written: a ticket that is somewhere else now
 is skipped. Assignee is a name with a Jira seat, `none` to unassign, or `keep`. The whole file is checked before any
-call, and one wrong row refuses all of it. A `|` inside a cell is a wrong row.
+call, and one wrong row, or one change the agent may not make, refuses all of it. A `|` inside a cell is a wrong row.
 """
 
 import re
@@ -21,6 +21,7 @@ from .client import (
     RELEASE_HOLD_LABEL,
     REOPEN_FROM,
     REOPEN_LANES,
+    REOPEN_NEVER,
     REOPEN_QUEUED,
     AtlClient,
     AtlError,
@@ -54,6 +55,8 @@ def _row(cells: list[str]) -> Row:
         raise AtlError(f"{key}: From is '{was}', not {' or '.join(REOPEN_FROM)}")
     if not _lane(to) or REOPEN_LANES.index(_lane(to)) >= REOPEN_LANES.index(_lane(was)):
         raise AtlError(f"{key}: '{to}' is not a status before '{was}'")
+    if _lane(to) in REOPEN_NEVER.get(key.split("-")[0], ()):
+        raise AtlError(f"{key}: a developed ticket never goes back to {_lane(to)} (Ahmed, 16/12/2026)")
     assignee = assignee.lower()
     if assignee not in ("none", "keep", *JIRA_ACCOUNTS):
         raise AtlError(f"{key}: Assignee is '{assignee}', not none, keep or one of {', '.join(JIRA_ACCOUNTS)}")
@@ -95,27 +98,29 @@ def parse_list(text: str) -> list[Row]:
     return rows
 
 
-def describe(key: str, was: str, to: str, assignee: str, agent_hold: bool) -> str:
+def describe(key: str, was: str, to: str, assignee: str, agent_hold: bool, notes: list[str]) -> str:
     """What a move does, in one line: `DFP-1: Released -> Refinement, unassigned, +release-hold`."""
     who = {"": "", "none": ", unassigned"}.get(assignee.lower(), f", assigned to {assignee.capitalize()}")
     queued = to in REOPEN_QUEUED
     hold = " +agent-hold" if agent_hold and queued else ""
     note = " (a status the agent queues start work from)" if queued and not hold else ""
-    return f"{key}: {was} -> {to}{who}, +{RELEASE_HOLD_LABEL}{hold}{note}"
+    return f"{key}: {was} -> {to}{who}, +{RELEASE_HOLD_LABEL}{hold}{note}" + "".join(f"; note: {n}" for n in notes)
 
 
 def reopen_list(client: AtlClient, rows: list[Row], dry_run: bool, agent_hold: bool) -> tuple[list[str], bool]:
-    """Reopen every row, or only check it with `dry_run`. One ticket's failure never stops or hides the others.
+    """Reopen every row, or only check it with `dry_run`. Refused whole, before any call, when the agent may not
+    make one of the changes. After that one ticket's failure never stops or hides the others.
     Returns the lines to print and whether any ticket failed."""
+    client.check_reopener(any(row.assignee for row in rows))
     lines: list[str] = []
     done = skipped = failed = 0
     for row in rows:
+        notes: list[str] = []
         try:
-            was, to = client.jira_reopen(row.key, row.to, row.why, dry_run, row.assignee, agent_hold, row.was)
+            was, to = client.jira_reopen(row.key, row.to, row.why, dry_run, row.assignee, agent_hold, row.was, notes)
             done += 1
-            lines.append(
-                f"{'would move' if dry_run else 'moved'}  {describe(row.key, was, to, row.assignee, agent_hold)}"
-            )
+            line = describe(row.key, was, to, row.assignee, agent_hold, notes)
+            lines.append(f"{'would move' if dry_run else 'moved'}  {line}")
         except StatusChanged as changed:
             skipped += 1
             lines.append(f"SKIPPED  {changed} (target: {row.to})")

@@ -731,6 +731,10 @@ REOPEN_LANES = (
     "Released",
 )
 REOPEN_FROM = ("Ready for Release", "Released")
+# Development work: a move there needs an unreleased Fix Version, as jira-start and jira-ready do.
+REOPEN_NEEDS_VERSION = ("Ready for Development", "In Development")
+# A developed MOFA ticket never goes back to Refinement (Ahmed, 16/12/2026). DFP is not affected.
+REOPEN_NEVER = {"MOFA": ("Refinement",)}
 # The label both auto-release jobs and the n8n release workflow skip (release.py HOLD_LABEL). jira-reopen adds it before
 # the move, so a reopened issue that reaches Ready for Release again waits until someone removes the label on purpose.
 RELEASE_HOLD_LABEL = "release-hold"
@@ -2168,6 +2172,15 @@ class AtlClient:
             sc.record_issued(issue, review_text, datetime.datetime.now(_UTC).strftime("%Y-%m-%dT%H:%M:%SZ"))
         return {"status": status, "in_scope": inside, "out_of_scope": outside, "review_text": review_text}
 
+    def check_reopener(self, assigns: bool) -> None:
+        """Refuse an agent that may not reopen, or may not assign when the change names an assignee. Makes no call."""
+        if self.agent not in REOPENERS:
+            raise AtlError(
+                f"jira-reopen is for {' or '.join(a.capitalize() for a in REOPENERS)}, not {self.agent.capitalize()}"
+            )
+        if assigns and self.agent not in ASSIGNERS:
+            raise AtlError(f"{self.display} does not assign issues (only {', '.join(ASSIGNERS)})")
+
     def jira_reopen(
         self,
         issue: str,
@@ -2177,23 +2190,23 @@ class AtlClient:
         assignee: str = "",
         agent_hold: bool = False,
         expected: str = "",
+        notes: list[str] | None = None,
     ) -> tuple[str, str]:
         """Move a DFP or MOFA issue back from Released or Ready for Release to an earlier status (BASITA-273).
 
         Only the agents in REOPENERS. Refuses, before any write: an issue outside DFP_LIKE, an Epic, a status not in
-        REOPEN_FROM, a target that is not an earlier lane, an empty reason, and a transition the workflow doesn't
+        REOPEN_FROM, a target that is not an earlier lane, a target in REOPEN_NEVER for the project, a target in
+        REOPEN_NEEDS_VERSION without an unreleased Fix Version, an empty reason, and a transition the workflow doesn't
         offer. Then, in this order: it adds RELEASE_HOLD_LABEL (so no auto-release job moves it forward again), posts
         the reason as a signed comment, and moves the issue. A failure in the middle leaves the issue held where it
         was, and running it again finishes the job. `assignee` is a name with a Jira seat or `none` (only ASSIGNERS);
         empty leaves it. `agent_hold` also adds AGENT_HOLD_LABEL when the target is a status the agent queues take work
         from. Both go in the same request as the first label, so no queue sees the issue without them. `expected` is
         the status the caller last saw: anything else raises StatusChanged. With `dry_run` it makes the same reads and
-        checks and writes nothing. Returns the old status and the new one.
+        checks and writes nothing. `notes`, when given, gets what the caller should know but nothing refuses.
+        Returns the old status and the new one.
         Needs read:jira-work, write:jira-work and write:comment:jira."""
-        if self.agent not in REOPENERS:
-            raise AtlError(
-                f"jira-reopen is for {' or '.join(a.capitalize() for a in REOPENERS)}, not {self.agent.capitalize()}"
-            )
+        self.check_reopener(bool(assignee))
         if not ISSUE_KEY.match(issue):
             raise AtlError(f"'{issue}' is not an issue key")
         if issue.split("-")[0] not in DFP_LIKE:
@@ -2206,15 +2219,17 @@ class AtlClient:
         if wanted is None or REOPEN_LANES[wanted] == "Released":
             raise AtlError(f"'{target}' is not a status to reopen to (known: {', '.join(REOPEN_LANES[:-1])})")
         to = REOPEN_LANES[wanted]
+        if to in REOPEN_NEVER.get(issue.split("-")[0], ()):
+            raise AtlError(f"{issue}: a developed ticket never goes back to {to} (Ahmed, 16/12/2026)")
         edit: dict = {}
         if assignee:
-            if self.agent not in ASSIGNERS:
-                raise AtlError(f"{self.display} does not assign issues (only {', '.join(ASSIGNERS)})")
             if assignee.lower() != "none" and assignee.lower() not in JIRA_ACCOUNTS:
                 raise AtlError(f"'{assignee}' has no Jira seat to assign to (known: {', '.join(JIRA_ACCOUNTS)})")
             account = JIRA_ACCOUNTS.get(assignee.lower())
             edit["fields"] = {"assignee": {"accountId": account} if account else None}
-        fields = self._call("GET", "jira", f"/rest/api/3/issue/{issue}?fields=status,issuetype,labels")["fields"]
+        fields = self._call(
+            "GET", "jira", f"/rest/api/3/issue/{issue}?fields=status,issuetype,labels,fixVersions,parent"
+        )["fields"]
         if (fields.get("issuetype") or {}).get("name") == "Epic":
             raise AtlError(f"{issue}: an Epic is never worked as a ticket, jira-reopen does not move it")
         status = fields["status"]["name"]
@@ -2224,6 +2239,16 @@ class AtlClient:
             raise AtlError(f"{issue}: status is '{status}', jira-reopen only leaves {' or '.join(REOPEN_FROM)}")
         if wanted >= lanes[status.lower()]:
             raise AtlError(f"{issue}: '{to}' is not earlier than '{status}'")
+        owner = self._fix_version_owner(issue, fields)
+        if owner and to in REOPEN_NEEDS_VERSION:
+            raise AtlError(
+                f"{issue}: {owner} has no unreleased Fix Version, and no development issue goes to {to} without one "
+                "(Ahmed, 24/11/2026). Set the version first, then reopen it."
+            )
+        if notes is not None and owner:
+            notes.append("no unreleased Fix Version")
+        if notes is not None and PICKED_LABEL in (fields.get("labels") or []):
+            notes.append(f"still labelled {PICKED_LABEL}, which the MOFA queue skips")
         moves = self._call("GET", "jira", f"/rest/api/3/issue/{issue}/transitions").get("transitions", [])
         chosen = next((t for t in moves if t["to"]["name"].lower() == to.lower()), None)
         if chosen is None:

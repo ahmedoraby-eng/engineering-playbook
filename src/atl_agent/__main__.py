@@ -50,7 +50,8 @@ no auto-release job releases it again, posts the reason as a signed comment, the
 someone removes it with jira-edit. --assignee reassigns it (Adam only). --agent-hold also adds the label `agent-hold`
 when the new status is one the agent queues start work from. --dry-run makes every check and writes nothing. With
 --list the target is a Markdown file with tables | Ticket | From | To | Assignee | Reason | (see reopen.py): the whole
-file is checked first, and a ticket no longer in its From status is skipped.
+file is checked first, and a ticket no longer in its From status is skipped. Ready for Development and In Development
+need an unreleased Fix Version, and a MOFA issue never goes back to Refinement.
 `jira-create <PROJECT> <Story|Task|Bug|Sub-task|Epic> "summary" "description"` creates an issue, signed in its
 description and unassigned unless --assignee says otherwise.
 `jira-edit <KEY>` changes the fields named by its options in one request, as the agent's own user (BASITA-169):
@@ -727,8 +728,11 @@ def _reopen(args, token_source, transport) -> int:
         return 2
     try:
         client = _client(args, token_source, transport)
-        was, now = client.jira_reopen(args.target, args.to, why, args.dry_run, args.assignee, args.agent_hold)
-        line = describe(args.target, was, now, args.assignee, args.agent_hold)
+        notes: list[str] = []
+        was, now = client.jira_reopen(
+            args.target, args.to, why, args.dry_run, args.assignee, args.agent_hold, notes=notes
+        )
+        line = describe(args.target, was, now, args.assignee, args.agent_hold, notes)
         print(f"would move  {line}. Dry run: nothing was written." if args.dry_run else f"moved  {line}")
     except AtlError as error:
         print(f"atl: {error}", file=sys.stderr)
