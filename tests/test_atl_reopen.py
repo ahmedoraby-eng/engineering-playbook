@@ -7,9 +7,10 @@ from test_atl_done import CLOUD, COMMENTED, MOVED, TOKEN, FakeTransport, client,
 
 from atl_agent import AtlError
 from atl_agent.__main__ import main
-from atl_agent.client import AGENTS, RELEASE_HOLD_LABEL, REOPEN_LANES, REOPENERS
+from atl_agent.client import AGENTS, JIRA_ACCOUNTS, RELEASE_HOLD_LABEL, REOPEN_LANES, REOPEN_QUEUED, REOPENERS
 from atl_agent.release import HOLD_LABEL
 from atl_agent.release_mofa import release_issues
+from atl_agent.reopen import parse_list
 
 WHY = "Two acceptance criteria were never built."
 LABELLED = (204, "")
@@ -148,25 +149,210 @@ def test_the_label_is_the_one_the_release_jobs_skip():
     assert RELEASE_HOLD_LABEL == HOLD_LABEL
 
 
-def test_the_mofa_release_job_leaves_a_reopened_issue_even_in_ready_for_release():
-    class Git:
-        def load(self):
-            pass
+class Board:
+    """One issue in a fake Jira that keeps what is written to it, read by jira_reopen and by the release job."""
 
-    class Jira:
-        def jira_jql(self, jql, limit):
-            return {"issues": []}
+    def __init__(self, status="Released"):
+        self.status, self.labels, self.calls = status, ["agent-picked"], []
 
-    held = {
-        "key": "MOFA-7",
-        "type": "Story",
-        "status": "Ready for Release",
-        "summary": "[ADO-1] x",
-        "labels": [RELEASE_HOLD_LABEL],
-        "fix_versions": ["V1"],
+    def __call__(self, method, url, headers, body):
+        path, sent = url.split(CLOUD, 1)[1], json.loads(body) if body else None
+        self.calls.append((method, path, headers, sent))
+        if method == "PUT":
+            self.labels += [x["add"] for x in sent["update"]["labels"]]
+        elif method == "POST" and path.endswith("/transitions"):
+            self.status = REOPEN_LANES[int(sent["transition"]["id"][:-1]) - 1]
+        elif method == "GET":
+            return moves() if path.endswith("/transitions") else released(status=self.status, labels=self.labels)
+        return (200, "{}")
+
+    def jira_jql(self, jql, limit):
+        return {"issues": [self.as_read()]}
+
+    def as_read(self):
+        return {
+            "key": "MOFA-7",
+            "type": "Story",
+            "status": self.status,
+            "summary": "[ADO-1] x",
+            "labels": self.labels,
+            "fix_versions": ["V1"],
+        }
+
+
+class Shipped:
+    """Git evidence that would release the issue: one commit, and it is in main."""
+
+    def load(self):
+        pass
+
+    def claimed_evidence(self, key):
+        return ["abc1234"], [], []
+
+    def evidence(self, key, ado):
+        return ["abc1234"], []
+
+
+def release_run(board):
+    records = []
+    lines, moved, failed = release_issues(
+        board, Shipped(), dry_run=True, issues=[board.as_read()], versions=frozenset({"V1"}), records=records
+    )
+    assert not failed
+    return records[0]["verdict"], records[0]["reason"]
+
+
+def test_the_release_job_would_release_this_issue_without_the_label():
+    """The control: the same issue and evidence, accepted and not held, is released."""
+    assert release_run(Board("Ready for Release")) == ("release", "ok")
+
+
+@pytest.mark.parametrize("start", ["Released", "Ready for Release"])
+@pytest.mark.parametrize("to", ["In Development", "Refinement"])
+def test_the_release_job_never_puts_a_reopened_issue_back(start, to):
+    board = Board(start)
+    client(board, "adam").jira_reopen("MOFA-7", to, WHY)
+    assert board.status == to
+    assert release_run(board) == ("left", "wrong_status")
+    board.status = "Ready for Release"  # worked again and accepted again
+    assert release_run(board) == ("left", "release_hold")
+
+
+# ---------- the assignee and agent-hold ----------
+
+
+def test_the_assignee_and_both_labels_go_in_one_request_before_the_move():
+    transport = happy()
+    client(transport, "adam").jira_reopen("MOFA-7", "Refinement", WHY, assignee="none", agent_hold=True)
+    sent = writes(transport)
+    assert [w[0] for w in sent] == ["PUT", "POST", "POST"]
+    assert sent[0][2] == {
+        "fields": {"assignee": None},
+        "update": {"labels": [{"add": "release-hold"}, {"add": "agent-hold"}]},
     }
-    lines, moved, failed = release_issues(Jira(), Git(), issues=[held], versions=frozenset({"V1"}))
-    assert lines == ["MOFA-7: left, labelled release-hold"] and not moved and not failed
+    assert "no agent starts on it" in comment_text(transport.calls[3])
+
+
+def test_a_name_assigns_and_agent_hold_is_not_added_where_nothing_starts():
+    transport = happy()
+    client(transport, "adam").jira_reopen("MOFA-7", "In Development", WHY, assignee="Malek", agent_hold=True)
+    assert writes(transport)[0][2] == {
+        "fields": {"assignee": {"accountId": JIRA_ACCOUNTS["malek"]}},
+        "update": {"labels": [{"add": "release-hold"}]},
+    }
+
+
+@pytest.mark.parametrize("agent,who,text", [("talia", "adam", "does not assign"), ("adam", "nobody", "no Jira seat")])
+def test_a_wrong_assignee_is_refused_before_any_call(agent, who, text):
+    transport = FakeTransport()
+    with pytest.raises(AtlError, match=text):
+        client(transport, agent).jira_reopen("MOFA-7", "Refinement", WHY, assignee=who)
+    assert transport.calls == []
+
+
+def test_queued_statuses_are_lanes():
+    assert set(REOPEN_QUEUED) < set(REOPEN_LANES) and "In Development" not in REOPEN_QUEUED
+
+
+# ---------- the list ----------
+
+HEAD = "| Ticket | From | To | Assignee | Reason |\n|---|---|---|---|---|\n"
+LIST = f"""# A list
+
+## Build again
+{HEAD}| DFP-1 | Released | In Development | malek | First gap |
+
+## Wait
+{HEAD}| DFP-2 | Ready for Release | refinement | none | Second gap |
+| DFP-3 | Released | Refinement | keep | Third gap |
+"""
+
+
+def listed(tmp_path, transport, *args, text=LIST, agent="adam"):
+    path = tmp_path / "list.md"
+    path.write_text(text, encoding="utf-8")
+    return run(transport, "jira-reopen", str(path), "--list", *args, agent=agent)
+
+
+def test_the_list_dry_run_prints_every_ticket_and_writes_nothing(tmp_path, capsys):
+    transport = FakeTransport(
+        released(), moves(), released(status="Ready for Release"), moves(), released(status="In Testing")
+    )
+    assert listed(tmp_path, transport, "--dry-run") == 0
+    assert writes(transport) == []
+    queued = "(a status the agent queues start work from)"
+    assert capsys.readouterr().out.splitlines() == [
+        "would move  DFP-1: Released -> In Development, assigned to Malek, +release-hold",
+        "    reason: First gap",
+        f"would move  DFP-2: Ready for Release -> Refinement, unassigned, +release-hold {queued}",
+        "    reason: Second gap",
+        "SKIPPED  DFP-3: now in 'In Testing', the list says 'Released' (target: Refinement)",
+        "    reason: Third gap",
+        "3 tickets: 2 would move, 1 skipped, 0 failed. Dry run: nothing was written.",
+    ]
+
+
+def test_released_is_not_ready_for_release_on_the_list(tmp_path, capsys):
+    """Both can be reopened, but a ticket that moved between them since the list was written is still skipped."""
+    text = f"{HEAD}| DFP-2 | Ready for Release | Refinement | none | x |\n"
+    transport = FakeTransport(released())
+    assert listed(tmp_path, transport, text=text) == 0
+    assert writes(transport) == [] and "1 skipped" in capsys.readouterr().out
+
+
+def test_one_failure_does_not_stop_the_others(tmp_path, capsys):
+    transport = FakeTransport(
+        *(released(), moves(), LABELLED, COMMENTED, (500, "{}")),
+        *(released(status="Ready for Release"), moves(), LABELLED, COMMENTED, MOVED),
+        *(released(), moves(), LABELLED, COMMENTED, MOVED),
+    )
+    assert listed(tmp_path, transport, "--agent-hold") == 1
+    out = capsys.readouterr().out
+    assert "FAILED  DFP-1" in out and "moved  DFP-2" in out and "+release-hold +agent-hold" in out
+    assert "3 tickets: 2 moved, 0 skipped, 1 failed." in out and "Dry run" not in out
+
+
+@pytest.mark.parametrize(
+    "row,text",
+    [
+        ("| 7 | Released | Refinement | none | x |", "'7' is not a DFP or MOFA issue key"),
+        ("| BASITA-7 | Released | Refinement | none | x |", "is not a DFP or MOFA issue key"),
+        ("| DFP-7 | In Testing | Refinement | none | x |", "From is 'In Testing'"),
+        ("| DFP-7 | Released | Closed | none | x |", "'Closed' is not a status before"),
+        ("| DFP-7 | Ready for Release | Released | none | x |", "'Released' is not a status before"),
+        ("| DFP-7 | Released | Refinement | someone | x |", "Assignee is 'someone'"),
+        ("| DFP-7 | Released | Refinement | none | |", "no reason"),
+        ("| DFP-7 | Released | Refinement | none | a | b |", "6 cells, not 5"),
+        ("| DFP-1 | Released | Refinement | none | again |", "on the list twice"),
+    ],
+)
+def test_one_wrong_row_refuses_the_whole_list_before_any_call(tmp_path, capsys, row, text):
+    transport = FakeTransport()
+    good = "| DFP-1 | Released | Refinement | none | fine |\n"
+    assert listed(tmp_path, transport, text=HEAD + good + row + "\n") == 1
+    assert transport.calls == []
+    err = capsys.readouterr().err
+    assert "line 4: " in err and text in err
+
+
+@pytest.mark.parametrize(
+    "text", ["no table here", "| Ticket | From | Reason |\n|---|---|---|\n| DFP-1 | Released | x |"]
+)
+def test_a_list_without_the_right_table_is_refused(text):
+    with pytest.raises(AtlError):
+        parse_list(text)
+
+
+def test_only_adam_and_talia_run_a_list(tmp_path, capsys):
+    transport = FakeTransport()
+    text = f"{HEAD}| DFP-1 | Released | Refinement | keep | x |\n"
+    assert listed(tmp_path, transport, text=text, agent="basel") == 1
+    assert transport.calls == [] and "is for Adam or Talia, not Basel" in capsys.readouterr().out
+
+
+def test_a_missing_list_file_is_an_error(capsys):
+    assert run(FakeTransport(), "jira-reopen", "/nowhere/list.md", "--list") == 1
+    assert "atl: " in capsys.readouterr().err
 
 
 # ---------- the command ----------
@@ -178,14 +364,14 @@ def run(transport, *args, agent="adam"):
 
 def test_the_command_reports_the_move(capsys):
     assert run(happy(), "jira-reopen", "MOFA-7", "--to", "In Testing", "--why", WHY) == 0
-    assert capsys.readouterr().out == "MOFA-7: Released -> In Testing, labelled release-hold, by Adam\n"
+    assert capsys.readouterr().out == "moved  MOFA-7: Released -> In Testing, +release-hold\n"
 
 
 def test_dry_run_checks_everything_and_writes_nothing(capsys):
     transport = FakeTransport(released(), moves())
     assert run(transport, "jira-reopen", "MOFA-7", "--to", "In Testing", "--why", WHY, "--dry-run") == 0
     assert writes(transport) == [] and len(transport.calls) == 2
-    assert "would move Released -> In Testing" in capsys.readouterr().out
+    assert "would move  MOFA-7: Released -> In Testing" in capsys.readouterr().out
 
 
 def test_dry_run_still_refuses(capsys):
@@ -200,7 +386,12 @@ def test_dry_run_still_refuses(capsys):
         ("jira-reopen", "MOFA-7", "--why", WHY),
         ("jira-reopen", "MOFA-7", "--to", "In Testing"),
         ("jira-reopen", "MOFA-7", "extra", "--to", "In Testing", "--why", WHY),
-        ("jira-reopen", "MOFA-7", "--to", "In Testing", "--why", WHY, "--assignee", "malek"),
+        ("jira-reopen", "MOFA-7", "--to", "In Testing", "--why", WHY, "--label", "x"),
+        ("jira-reopen", "list.md", "--list", "--to", "In Testing"),
+        ("jira-reopen", "list.md", "--list", "--why", WHY),
+        ("jira-reopen", "list.md", "--list", "--assignee", "malek"),
+        ("jira-comment", "MOFA-7", "text", "--agent-hold"),
+        ("jira-start", "BASITA-7", "--list"),
         ("jira-done", "BASITA-7", "--why", WHY, "--dry-run"),
         ("jira-comment", "MOFA-7", "text", "--dry-run"),
         ("jira-flow", "MOFA-7", "accept", "ok", "--to", "In Testing"),

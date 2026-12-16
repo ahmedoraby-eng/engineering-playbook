@@ -9,7 +9,9 @@
     atl <agent> jira-wontdo BASITA-1 --why "reason" [--ahmed "his words, verbatim"]
     atl <agent> jira-ready BASITA-1 ["text"]
     atl adam jira-return DFP-1 "reason"
-    atl <adam|talia> jira-reopen DFP-1 --to "In Development" --why "reason" [--dry-run]
+    atl <adam|talia> jira-reopen DFP-1 --to "In Development" --why "reason" [--assignee <name|none>] [--agent-hold]
+        [--dry-run]
+    atl <adam|talia> jira-reopen list.md --list [--agent-hold] [--dry-run]
     atl salma jira-dismiss DFP-1 --reason "Not a Bug" ["text"]
     atl <agent> jira-edit DFP-1 [--add-label L] [--remove-label L] [--set-labels "a,b"] [--assignee <name|none>]
         [--description "text"] [--priority High] [--fix-version V] [--remove-fix-version V] [--set-fix-versions "a,b"]
@@ -45,7 +47,10 @@ deletes nothing.
 `jira-reopen <KEY> --to "<status>" --why "reason" [--dry-run]` (BASITA-273) moves a DFP or MOFA issue back from
 Released or Ready for Release to an earlier status, for Adam and Talia only. It adds the label `release-hold` first, so
 no auto-release job releases it again, posts the reason as a signed comment, then moves it. The label stays until
-someone removes it with jira-edit. --dry-run makes every check and writes nothing.
+someone removes it with jira-edit. --assignee reassigns it (Adam only). --agent-hold also adds the label `agent-hold`
+when the new status is one the agent queues start work from. --dry-run makes every check and writes nothing. With
+--list the target is a Markdown file with tables | Ticket | From | To | Assignee | Reason | (see reopen.py): the whole
+file is checked first, and a ticket no longer in its From status is skipped.
 `jira-create <PROJECT> <Story|Task|Bug|Sub-task|Epic> "summary" "description"` creates an issue, signed in its
 description and unassigned unless --assignee says otherwise.
 `jira-edit <KEY>` changes the fields named by its options in one request, as the agent's own user (BASITA-169):
@@ -114,7 +119,6 @@ from pathlib import Path
 from .client import (
     CLOSE_REASONS,
     ISSUE_KEY,
-    RELEASE_HOLD_LABEL,
     SEND_BACK_AGENTS,
     WONT_DO_LABEL,
     AtlClient,
@@ -125,6 +129,7 @@ from .client import (
     github_prs,
     keychain_token,
 )
+from .reopen import describe, parse_list, reopen_list
 from .scope import ScopeError, load_findings
 from .scope import brief_lines as scope_brief_lines
 
@@ -188,7 +193,7 @@ def main(argv: list[str] | None = None, token_source=keychain_token, transport=N
         default=[],
         help="jira-create, confluence-create, confluence-edit: a label to add (repeatable; Confluence never removes)",
     )
-    parser.add_argument("--assignee", default="", help="jira-create, jira-ready: who gets the issue")
+    parser.add_argument("--assignee", default="", help="jira-create, jira-ready, jira-reopen: who gets the issue")
     parser.add_argument("--link", default="", help="jira-create: an issue this one relates to")
     parser.add_argument("--storage", action="store_true", help="the text is Confluence storage format")
     parser.add_argument("--add-label", action="append", default=[], help="jira-edit: add a label (repeatable)")
@@ -215,6 +220,12 @@ def main(argv: list[str] | None = None, token_source=keychain_token, transport=N
     )
     parser.add_argument("--to", default="", help="jira-reopen: the earlier status the issue goes back to")
     parser.add_argument("--dry-run", action="store_true", help="jira-reopen: check everything, write nothing")
+    parser.add_argument("--list", dest="from_list", action="store_true", help="jira-reopen: the target is a list file")
+    parser.add_argument(
+        "--agent-hold",
+        action="store_true",
+        help="jira-reopen: also label agent-hold where the new status is one the agent queues start work from",
+    )
     parser.add_argument("--ahmed", default="", help="jira-wontdo: Ahmed's words when he cancelled the issue, verbatim")
     parser.add_argument(
         "--out",
@@ -274,9 +285,9 @@ def main(argv: list[str] | None = None, token_source=keychain_token, transport=N
     if args.command not in ("jira-done", "jira-wontdo", "jira-reopen") and args.done_why:
         print(f"atl: --why is for jira-done, jira-wontdo and jira-reopen, not {args.command}", file=sys.stderr)
         return 2
-    if args.command != "jira-reopen" and (args.to or args.dry_run):
+    if args.command != "jira-reopen" and (args.to or args.dry_run or args.from_list or args.agent_hold):
         # --dry-run above all: another command would ignore it and write.
-        print(f"atl: --to and --dry-run are for jira-reopen, not {args.command}", file=sys.stderr)
+        print(f"atl: --to, --list, --agent-hold and --dry-run are for jira-reopen, not {args.command}", file=sys.stderr)
         return 2
     if args.command != "jira-wontdo" and args.ahmed:
         print(f"atl: --ahmed is for jira-wontdo, not {args.command}", file=sys.stderr)
@@ -694,21 +705,31 @@ def _done(args, token_source, transport, pr_source) -> int:
 
 def _reopen(args, token_source, transport) -> int:
     """jira-reopen (BASITA-273): back from Released or Ready for Release to an earlier status."""
-    others = (args.mention, args.reason, args.title, args.parent, args.label, args.assignee, args.link, args.storage)
+    others = (args.mention, args.reason, args.title, args.parent, args.label, args.link, args.storage)
     if args.text or args.why or args.description or any(others):
-        print('atl: jira-reopen takes the issue key, --to "status", --why "reason" and --dry-run only', file=sys.stderr)
+        print("atl: jira-reopen takes the issue key or --list file and its own options only", file=sys.stderr)
         return 2
+    if args.from_list:
+        if args.to or args.done_why or args.assignee:
+            print("atl: with --list, the file gives each ticket's status, reason and assignee", file=sys.stderr)
+            return 2
+        try:
+            rows = parse_list(Path(args.target).read_text(encoding="utf-8"))
+            lines, failed = reopen_list(_client(args, token_source, transport), rows, args.dry_run, args.agent_hold)
+        except (AtlError, OSError, UnicodeDecodeError) as error:
+            print(f"atl: {error}", file=sys.stderr)
+            return 1
+        print("\n".join(lines))
+        return 1 if failed else 0
     why = sys.stdin.read() if args.done_why == "-" else args.done_why
     if not args.to.strip() or not why.strip():
         print('atl: jira-reopen needs --to "status" and --why "reason"', file=sys.stderr)
         return 2
     try:
         client = _client(args, token_source, transport)
-        was, now = client.jira_reopen(args.target, args.to, why, args.dry_run)
-        if args.dry_run:
-            print(f"{args.target}: would move {was} -> {now}, labelled {RELEASE_HOLD_LABEL} (dry run, nothing written)")
-        else:
-            print(f"{args.target}: {was} -> {now}, labelled {RELEASE_HOLD_LABEL}, by {client.display}")
+        was, now = client.jira_reopen(args.target, args.to, why, args.dry_run, args.assignee, args.agent_hold)
+        line = describe(args.target, was, now, args.assignee, args.agent_hold)
+        print(f"would move  {line}. Dry run: nothing was written." if args.dry_run else f"moved  {line}")
     except AtlError as error:
         print(f"atl: {error}", file=sys.stderr)
         return 1

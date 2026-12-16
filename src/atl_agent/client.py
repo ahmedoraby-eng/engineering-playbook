@@ -44,6 +44,10 @@ class AtlError(Exception):
     """A failed call. The message never contains the token."""
 
 
+class StatusChanged(AtlError):
+    """The issue is no longer in the status the caller last saw (jira-reopen's list)."""
+
+
 class LinkCommentError(AtlError):
     """jira_md wrote the snapshot at `path`, but its link comment failed. A read can still use the file."""
 
@@ -730,6 +734,10 @@ REOPEN_FROM = ("Ready for Release", "Released")
 # The label both auto-release jobs and the n8n release workflow skip (release.py HOLD_LABEL). jira-reopen adds it before
 # the move, so a reopened issue that reaches Ready for Release again waits until someone removes the label on purpose.
 RELEASE_HOLD_LABEL = "release-hold"
+# The statuses an agent queue takes work from, whoever the issue is assigned to (MOFA's queue gives every Refinement
+# issue to Adam). In Development starts nothing. `agent-hold` is the label every queue skips.
+REOPEN_QUEUED = ("Refinement", "Ready for Development", "Ready for Testing", "Ready for Acceptance")
+AGENT_HOLD_LABEL = "agent-hold"
 
 
 def _status_key(name: str) -> str:
@@ -2160,15 +2168,27 @@ class AtlClient:
             sc.record_issued(issue, review_text, datetime.datetime.now(_UTC).strftime("%Y-%m-%dT%H:%M:%SZ"))
         return {"status": status, "in_scope": inside, "out_of_scope": outside, "review_text": review_text}
 
-    def jira_reopen(self, issue: str, target: str, why: str, dry_run: bool = False) -> tuple[str, str]:
+    def jira_reopen(
+        self,
+        issue: str,
+        target: str,
+        why: str,
+        dry_run: bool = False,
+        assignee: str = "",
+        agent_hold: bool = False,
+        expected: str = "",
+    ) -> tuple[str, str]:
         """Move a DFP or MOFA issue back from Released or Ready for Release to an earlier status (BASITA-273).
 
         Only the agents in REOPENERS. Refuses, before any write: an issue outside DFP_LIKE, an Epic, a status not in
         REOPEN_FROM, a target that is not an earlier lane, an empty reason, and a transition the workflow doesn't
         offer. Then, in this order: it adds RELEASE_HOLD_LABEL (so no auto-release job moves it forward again), posts
         the reason as a signed comment, and moves the issue. A failure in the middle leaves the issue held where it
-        was, and running it again finishes the job. It changes no other label and no assignee. With `dry_run` it makes
-        the same reads and checks and writes nothing. Returns the old status and the new one.
+        was, and running it again finishes the job. `assignee` is a name with a Jira seat or `none` (only ASSIGNERS);
+        empty leaves it. `agent_hold` also adds AGENT_HOLD_LABEL when the target is a status the agent queues take work
+        from. Both go in the same request as the first label, so no queue sees the issue without them. `expected` is
+        the status the caller last saw: anything else raises StatusChanged. With `dry_run` it makes the same reads and
+        checks and writes nothing. Returns the old status and the new one.
         Needs read:jira-work, write:jira-work and write:comment:jira."""
         if self.agent not in REOPENERS:
             raise AtlError(
@@ -2186,10 +2206,20 @@ class AtlClient:
         if wanted is None or REOPEN_LANES[wanted] == "Released":
             raise AtlError(f"'{target}' is not a status to reopen to (known: {', '.join(REOPEN_LANES[:-1])})")
         to = REOPEN_LANES[wanted]
+        edit: dict = {}
+        if assignee:
+            if self.agent not in ASSIGNERS:
+                raise AtlError(f"{self.display} does not assign issues (only {', '.join(ASSIGNERS)})")
+            if assignee.lower() != "none" and assignee.lower() not in JIRA_ACCOUNTS:
+                raise AtlError(f"'{assignee}' has no Jira seat to assign to (known: {', '.join(JIRA_ACCOUNTS)})")
+            account = JIRA_ACCOUNTS.get(assignee.lower())
+            edit["fields"] = {"assignee": {"accountId": account} if account else None}
         fields = self._call("GET", "jira", f"/rest/api/3/issue/{issue}?fields=status,issuetype,labels")["fields"]
         if (fields.get("issuetype") or {}).get("name") == "Epic":
             raise AtlError(f"{issue}: an Epic is never worked as a ticket, jira-reopen does not move it")
         status = fields["status"]["name"]
+        if expected and status.lower() != expected.strip().lower():
+            raise StatusChanged(f"{issue}: now in '{status}', the list says '{expected}'")
         if status.lower() not in [name.lower() for name in REOPEN_FROM]:
             raise AtlError(f"{issue}: status is '{status}', jira-reopen only leaves {' or '.join(REOPEN_FROM)}")
         if wanted >= lanes[status.lower()]:
@@ -2200,14 +2230,20 @@ class AtlClient:
             raise AtlError(f"{issue}: no transition to '{to}' is available from '{status}'")
         if dry_run:
             return status, to
-        if RELEASE_HOLD_LABEL not in (fields.get("labels") or []):
-            self._call(
-                "PUT", "jira", f"/rest/api/3/issue/{issue}", {"update": {"labels": [{"add": RELEASE_HOLD_LABEL}]}}
-            )
+        park = agent_hold and to in REOPEN_QUEUED
+        wants = [RELEASE_HOLD_LABEL] + ([AGENT_HOLD_LABEL] if park else [])
+        adds = [label for label in wants if label not in (fields.get("labels") or [])]
+        if adds:
+            edit["update"] = {"labels": [{"add": label} for label in adds]}
+        if edit:
+            self._call("PUT", "jira", f"/rest/api/3/issue/{issue}", edit)
+        parked = (
+            f" Labelled '{AGENT_HOLD_LABEL}', so no agent starts on it until that label is removed." if park else ""
+        )
         self.jira_comment(
             issue,
             f"Reopened: {status} -> {to}. {why}\n\nLabelled '{RELEASE_HOLD_LABEL}', so it is not released "
-            f"automatically again. Remove the label when it is accepted again.\n\n— {self.signature}",
+            f"automatically again. Remove the label when it is accepted again.{parked}\n\n— {self.signature}",
         )
         try:
             self._call("POST", "jira", f"/rest/api/3/issue/{issue}/transitions", {"transition": {"id": chosen["id"]}})
