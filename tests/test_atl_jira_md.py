@@ -639,7 +639,12 @@ def test_attachments_and_the_dates_are_in_the_core(tmp_path):
 def test_the_same_comments_give_the_same_files(tmp_path):
     first = _write(tmp_path, _mixed_comments())
     second = _write(tmp_path / "again", _mixed_comments()) if (tmp_path / "again").mkdir() is None else None
-    strip = lambda text: re.sub(r"fetched \S+ -->", "fetched X -->", text)  # noqa: E731
+
+    # the clock shows in two places, "fetched <t>" and "status as of <t>"; they differ when a second ticks over
+    def strip(text):
+        text = re.sub(r"fetched \S+ -->", "fetched X -->", text)
+        return re.sub(r"status as of \S+\)", "status as of X)", text)
+
     assert [strip(t) for t in first] == [strip(t) for t in second]
 
 

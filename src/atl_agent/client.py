@@ -2079,6 +2079,10 @@ class AtlClient:
             problems = review_guard(issue, action, prs, review)
             if problems:
                 raise AtlError(f"{issue}: {action} waits for the architect's review: " + "; ".join(problems))
+        if action == "accept" and issue.startswith("MOFA-"):
+            problem = self.mofa_placeholder_problem(issue)
+            if problem:
+                raise AtlError(f"{issue}: accept waits for the placeholder answer (R141a): {problem}")
         assignee = self._last_engineer(issue) if step["assign"] == LAST_ENGINEER else step["assign"]
         moves = self._call("GET", "jira", f"/rest/api/3/issue/{issue}/transitions").get("transitions", [])
         chosen = next((t for t in moves if t["to"]["name"].lower() == step["to"].lower()), None)
@@ -2087,6 +2091,41 @@ class AtlClient:
         self._call("PUT", "jira", f"/rest/api/3/issue/{issue}/assignee", {"accountId": assignee})
         self._call("POST", "jira", f"/rest/api/3/issue/{issue}/transitions", {"transition": {"id": chosen["id"]}})
         return chosen["to"]["name"]
+
+    def mofa_placeholder_problem(self, issue: str) -> str:
+        """R141a (Ahmed, 17/12/2026): a MOFA ticket reaches Ready for Release only with its placeholder answer on the
+        ticket: the label `placeholder-none`, or `has-placeholder` with an open ticket labelled `replaces-placeholder`
+        tied to it as a sub-task or by a Blocks link. Both labels together is no answer. Returns the problem, or ""
+        when answered. The same rules as ops/release-placeholders.py --key (Mazeed's ops repo), which checks the merge;
+        this is the earlier stop. Only reads (read:jira-work); a Jira error is an AtlError, so the move waits."""
+        data = self._call("GET", "jira", f"/rest/api/3/issue/{issue}?fields=labels,subtasks,issuelinks")["fields"]
+        labels = data.get("labels") or []
+        has, none = "has-placeholder" in labels, "placeholder-none" in labels
+        how = (
+            f"set it first, `atl adam jira-edit {issue} --add-label placeholder-none` (nothing runs on a "
+            f"stand-in) or `--add-label has-placeholder` and tie its replacing ticket (a sub-task, or a Blocks link)"
+        )
+        if has and none:
+            return "it carries has-placeholder and placeholder-none together; remove one"
+        if none:
+            return ""
+        if not has:
+            return f"it has no placeholder answer: {how}"
+        partners = [t["key"] for t in data.get("subtasks") or []]
+        for link in data.get("issuelinks") or []:
+            if (link.get("type") or {}).get("name", "").lower() == "blocks":
+                other = link.get("inwardIssue") or link.get("outwardIssue") or {}
+                if other.get("key"):
+                    partners.append(other["key"])
+        for key in sorted(set(partners)):
+            other = self._call("GET", "jira", f"/rest/api/3/issue/{key}?fields=labels,status")["fields"]
+            done = ((other.get("status") or {}).get("statusCategory") or {}).get("key") == "done"
+            if "replaces-placeholder" in (other.get("labels") or []) and not done:
+                return ""
+        return (
+            "it has has-placeholder but no open replacing ticket tied to it "
+            "(a sub-task or a Blocks link with replaces-placeholder)"
+        )
 
     def issue_scope(self, issue: str) -> dict:
         """G1 (BASITA-245): the issue's numbered ACs, open and closed linked issues, parent and open sub-tasks, from
