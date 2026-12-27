@@ -6,7 +6,7 @@ import pytest
 
 import atl_agent.__main__
 from atl_agent import AtlClient
-from atl_agent.client import BUG_DIRECT_STATUS, FLOW, JIRA_ACCOUNTS
+from atl_agent.client import BUG_DIRECT_STATUS, FLOW, JIRA_ACCOUNTS, SALMA_ACCOUNT
 from atl_agent.close import GUARDED
 from atl_agent.flowchart import DECIDED_NOT_BUILT, OTHER_STEPS, PICTURE, WORK_TYPES, _node, main, render
 
@@ -54,6 +54,7 @@ class Workflow:
                 "status": {"name": self.status, "statusCategory": {"key": CATEGORY[self.status]}},
                 "issuetype": {"name": self.type},
                 "labels": [],
+                **({"assignee": self.assignee} if getattr(self, "assignee", None) else {}),
                 "fixVersions": [{"id": "5", "released": False}],
                 # jira-ready needs numbered acceptance criteria (BASITA-245 B1); the flow under test is the statuses.
                 "description": {
@@ -79,6 +80,9 @@ def run(action: str, status: str) -> str:
     elif action == "start (work)":
         malek.jira_start("DFP-1")
     elif action == "start (testing)":
+        salma.jira_start("DFP-1")
+    elif action == "start (own test work)":
+        flow.assignee = {"accountId": SALMA_ACCOUNT}
         salma.jira_start("DFP-1")
     elif action == "dismiss":
         salma.jira_dismiss("DFP-1", "Duplicate")

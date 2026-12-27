@@ -6,6 +6,7 @@ import json
 import pytest
 
 from atl_agent import AtlClient, AtlError
+from atl_agent.client import SALMA_ACCOUNT
 from atl_agent.fixversion import has_unreleased, in_scope, load_scope
 
 TOKEN = "tok-" + "x" * 12
@@ -198,3 +199,30 @@ def test_mofa_is_in_the_fix_version_scope():
     assert in_scope("MOFA-1", "Story", [], scope) and in_scope("MOFA-2", "Bug", [], scope)
     assert not in_scope("MOFA-1", "Epic", [], scope)
     assert not in_scope("MOFA-1", "Task", ["project-plan"], scope)
+
+
+def own(assignee, status="Ready for Development"):
+    status_code, body = issue("Task", (OPEN,), status=status)
+    data = json.loads(body)
+    data["fields"]["assignee"] = {"accountId": assignee}
+    return (status_code, json.dumps(data))
+
+
+def test_salma_starts_her_own_dfp_issue_from_ready_for_development():
+    transport = FakeTransport(own(SALMA_ACCOUNT), MOVES, (204, ""), (204, ""))
+    assert client(transport, "salma").jira_start("DFP-9") == "In Development"
+
+
+@pytest.mark.parametrize(
+    ("key", "assignee", "status"),
+    [
+        ("DFP-9", "someone-else", "Ready for Development"),
+        ("DFP-9", SALMA_ACCOUNT, "Refinement"),
+        ("MOFA-9", SALMA_ACCOUNT, "Ready for Development"),
+    ],
+)
+def test_salma_still_pulls_nothing_else(key, assignee, status):
+    transport = FakeTransport(own(assignee, status))
+    with pytest.raises(AtlError, match="pulls only from"):
+        client(transport, "salma").jira_start(key)
+    assert len(transport.calls) == 1
