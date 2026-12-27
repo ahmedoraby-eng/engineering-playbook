@@ -10,13 +10,13 @@ Solid arrows are the steps of `jira-flow`, the table in `src/atl_agent/client.py
 flowchart TD
     in_development["In Development"]
     ready_for_testing["Ready for Testing"]
-    in_testing["In Testing"]
     ready_for_acceptance["Ready for Acceptance"]
+    in_testing["In Testing"]
+    ready_for_release["Ready for Release"]
     ready_for_development["Ready for Development"]
     closed["Closed"]
-    ready_for_release["Ready for Release"]
-    refinement["Refinement"]
     released["Released"]
+    refinement["Refinement"]
     in_development -->|"submit · Malek or Haya or Nora or Sherif or Maya<br/>next: Salma"| ready_for_testing
     in_testing -->|"pass · Salma<br/>next: Adam"| ready_for_acceptance
     in_testing -->|"fail · Salma<br/>next: whoever last worked it"| ready_for_development
@@ -30,6 +30,7 @@ flowchart TD
     ready_for_development -.->|"start (work) · Malek or Haya or Nora or Sherif or Maya<br/>next: same"| in_development
     ready_for_testing -.->|"start (testing) · Salma<br/>next: same"| in_testing
     ready_for_development -.->|"start (own test work) · Salma<br/>next: same"| in_development
+    in_development -.->|"submit (own test work) · Salma<br/>next: Adam"| ready_for_acceptance
     in_testing -.->|"dismiss · Salma<br/>next: no one"| closed
     ready_for_release -.->|"merged · merge job (Sherif's account)<br/>next: no one"| released
 ```
@@ -49,9 +50,10 @@ flowchart TD
 | start (work) | `jira-start` | Malek or Haya or Nora or Sherif or Maya | Ready for Development | In Development | same |
 | start (testing) | `jira-start` | Salma | Ready for Testing | In Testing | same |
 | start (own test work) | `jira-start` | Salma | Ready for Development | In Development | same |
+| submit (own test work) | `jira-flow` | Salma | In Development | Ready for Acceptance | Adam |
 | dismiss | `jira-dismiss` | Salma | In Testing | Closed | no one |
 | merged | `the merge (close.py)` | merge job (Sherif's account) | Ready for Release | Released | no one |
 
-7 steps are rows of the `jira-flow` table; 8 are made by other commands.
+7 steps are rows of the `jira-flow` table; 9 are made by other commands.
 
 Decided, not built (BASITA-41), so not drawn: the status In Acceptance, refuse, blocked, restart, reset.

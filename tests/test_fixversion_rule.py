@@ -6,7 +6,7 @@ import json
 import pytest
 
 from atl_agent import AtlClient, AtlError
-from atl_agent.client import SALMA_ACCOUNT
+from atl_agent.client import ADAM_ACCOUNT, SALMA_ACCOUNT
 from atl_agent.fixversion import has_unreleased, in_scope, load_scope
 
 TOKEN = "tok-" + "x" * 12
@@ -226,3 +226,35 @@ def test_salma_still_pulls_nothing_else(key, assignee, status):
     with pytest.raises(AtlError, match="pulls only from"):
         client(transport, "salma").jira_start(key)
     assert len(transport.calls) == 1
+
+
+def test_start_reads_a_lowercase_key_like_any_other():
+    transport = FakeTransport(own("someone-else"))
+    with pytest.raises(AtlError, match="DFP-9: in DFP Salma pulls only from"):
+        client(transport, "salma").jira_start("dfp-9")
+    assert "/issue/DFP-9?" in transport.calls[0][1]
+
+
+def submit_replies(assignee):
+    status = (
+        200,
+        json.dumps({"fields": {"status": {"name": "In Development", "statusCategory": {"key": "indeterminate"}}}}),
+    )
+    who = (200, json.dumps({"fields": {"assignee": {"accountId": assignee}}}))
+    moves = (200, json.dumps({"transitions": [{"id": "5", "to": {"name": "Ready for Acceptance"}}]}))
+    return status, who, moves, (204, ""), (204, "")
+
+
+def test_salma_submits_her_own_test_work_to_adam():
+    transport = FakeTransport(*submit_replies(SALMA_ACCOUNT))
+    moved = client(transport, "salma").jira_flow("dfp-9", "submit", settings={})
+    assert moved == "Ready for Acceptance"
+    assert transport.calls[3][2] == {"accountId": ADAM_ACCOUNT}
+
+
+@pytest.mark.parametrize(("key", "assignee"), [("DFP-9", "someone-else"), ("MOFA-9", SALMA_ACCOUNT)])
+def test_salma_submits_nothing_else(key, assignee):
+    transport = FakeTransport(*submit_replies(assignee))
+    with pytest.raises(AtlError, match="only a DFP issue assigned to her"):
+        client(transport, "salma").jira_flow(key, "submit", settings={})
+    assert [c[0] for c in transport.calls] == ["GET", "GET"]

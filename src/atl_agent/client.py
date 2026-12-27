@@ -671,6 +671,14 @@ FLOW = {
         "switch": "FLOW_APPROVE",
     },
 }
+# Salma's own test tickets (delegation R127, 27/12/2026): no one tests her test work, so her `submit` goes straight to
+# Adam. Only a DFP issue assigned to her; it stands in for FLOW["submit"] when she runs it.
+OWN_TEST_SUBMIT = {
+    "agents": ("salma",),
+    "from": "In Development",
+    "to": "Ready for Acceptance",
+    "assign": ADAM_ACCOUNT,
+}
 # BASITA-151: the review guard. With FLOW_REVIEW_GUARD on, submit needs Architecture review green on the head of every
 # open PR that mentions the issue; approve always does, and needs at least one such PR. A PR whose review isn't required
 # is green, so submit works as before for it, and an issue with no open PR (work that isn't code) submits as before.
@@ -1647,6 +1655,7 @@ class AtlClient:
         jira-done for work with no open PR (BASITA-178). Refuses an issue that is not in
         a To Do status or was already picked, so a second pickup can't happen.
         Needs read:jira-work and write:jira-work."""
+        issue = issue.strip().upper()  # every check below reads the project from the key
         data = self._call(
             "GET", "jira", f"/rest/api/3/issue/{issue}?fields=status,labels,assignee,issuetype,fixVersions,parent"
         )
@@ -2065,7 +2074,9 @@ class AtlClient:
         A row with a `switch` (approve) runs only when that switch is on; with FLOW_REVIEW_GUARD on, submit and
         approve run review_guard first (BASITA-151). Every check comes before the first write.
         Needs read:jira-work and write:jira-work."""
-        step = FLOW.get(action)
+        issue = issue.strip().upper()
+        own_test_work = action == "submit" and self.agent == "salma"
+        step = OWN_TEST_SUBMIT if own_test_work else FLOW.get(action)
         if not step:
             raise AtlError(f"unknown action '{action}' (known: {', '.join(FLOW)})")
         if not issue.startswith(tuple(f"{p}-" for p in DFP_LIKE)):
@@ -2081,6 +2092,10 @@ class AtlClient:
         status = self.jira_status(issue)["name"]
         if status.lower() != step["from"].lower():
             raise AtlError(f"{issue}: status is '{status}', {action} only leaves '{step['from']}'")
+        if own_test_work:
+            data = self._call("GET", "jira", f"/rest/api/3/issue/{issue}?fields=assignee")["fields"]
+            if not issue.startswith("DFP-") or (data.get("assignee") or {}).get("accountId") != SALMA_ACCOUNT:
+                raise AtlError(f"{issue}: Salma submits only a DFP issue assigned to her (her own test work)")
         # approve is the reviewed step, so its guard always runs; submit's only with FLOW_REVIEW_GUARD on.
         if guarded and (action == "approve" or settings.get("FLOW_REVIEW_GUARD") == "on"):
             problems = review_guard(issue, action, prs, review)

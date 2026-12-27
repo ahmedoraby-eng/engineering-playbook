@@ -84,6 +84,9 @@ def run(action: str, status: str) -> str:
     elif action == "start (own test work)":
         flow.assignee = {"accountId": SALMA_ACCOUNT}
         salma.jira_start("DFP-1")
+    elif action == "submit (own test work)":
+        flow.assignee = {"accountId": SALMA_ACCOUNT}
+        salma.jira_flow("DFP-1", "submit")
     elif action == "dismiss":
         salma.jira_dismiss("DFP-1", "Duplicate")
     else:

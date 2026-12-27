@@ -1109,7 +1109,6 @@ def test_flow_with_no_one_who_works_dfp_in_the_history_changes_nothing():
 @pytest.mark.parametrize(
     "agent, action",
     [
-        ("salma", "submit"),
         ("adam", "submit"),
         ("malek", "pass"),
         ("adam", "pass"),
