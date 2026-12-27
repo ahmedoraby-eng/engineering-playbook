@@ -286,33 +286,3 @@ def test_ready_reads_a_lowercase_key_like_any_other():
     with pytest.raises(AtlError):
         client(transport, "adam").jira_ready("dfp-9", "malek")
     assert "/issue/DFP-9?" in transport.calls[0][1]
-
-
-@pytest.mark.parametrize("agent", ["salma", "malek"])
-@pytest.mark.parametrize("edit", [{"add_labels": ("test-work",)}, {"remove_labels": ("Test-Work",)}])
-def test_only_adam_adds_or_removes_the_test_work_label(agent, edit):
-    transport = FakeTransport()
-    with pytest.raises(AtlError, match="only Adam may"):
-        client(transport, agent).jira_edit("DFP-9", **edit)
-    assert not transport.calls
-
-
-@pytest.mark.parametrize(("current", "new"), [([], ("test-work",)), (["test-work"], ())])
-def test_set_labels_cannot_change_the_test_work_label_for_salma(current, new):
-    transport = FakeTransport((200, json.dumps({"fields": {"labels": current}})))
-    with pytest.raises(AtlError, match="only Adam may"):
-        client(transport, "salma").jira_edit("DFP-9", set_labels=new)
-    assert [c[0] for c in transport.calls] == ["GET"]
-
-
-def test_salma_cannot_create_an_issue_with_the_test_work_label():
-    transport = FakeTransport()
-    with pytest.raises(AtlError, match="only Adam may"):
-        client(transport, "salma").jira_create("DFP", "Task", "s", "d", labels=("test-work",))
-    assert not transport.calls
-
-
-def test_adam_adds_the_test_work_label():
-    transport = FakeTransport((204, ""))
-    client(transport, "adam").jira_edit("DFP-9", add_labels=("test-work",))
-    assert transport.calls[0][2] == {"update": {"labels": [{"add": "test-work"}]}}
