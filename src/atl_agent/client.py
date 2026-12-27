@@ -928,10 +928,12 @@ def _ahmed_only(label: str) -> bool:
     return label.lower() in AHMED_ONLY_LABELS
 
 
-def _check_label(label: str, action: str = "set") -> None:
-    """An agent's label: one word, and never one only Ahmed sets."""
+def _check_label(label: str, agent: str, action: str = "set") -> None:
+    """An agent's label: one word, never one only Ahmed sets, and TEST_WORK_LABEL only from Adam."""
     if not label or re.search(r"\s", label) or _ahmed_only(label):
         raise AtlError(f"an agent does not {action} the label '{label}'")
+    if label.lower() == TEST_WORK_LABEL and agent != "adam":
+        raise AtlError(f"only Adam may {action} the label '{TEST_WORK_LABEL}': it lets Salma's work skip testing")
 
 
 def _check_issue(key: str) -> None:
@@ -1201,7 +1203,7 @@ class AtlClient:
         if parent and not (ISSUE_KEY.match(parent) and parent.startswith(f"{project}-")):
             raise AtlError(f"'{parent}' is not an issue in {project}")
         for label in labels:
-            _check_label(label)
+            _check_label(label, self.agent)
         fields = {
             "project": {"key": project},
             "issuetype": {"name": type_name},
@@ -1277,9 +1279,9 @@ class AtlClient:
         if set_labels is not None and (add_labels or remove_labels):
             raise AtlError("set the whole label list, or add and remove labels, not both")
         for label in add_labels:
-            _check_label(label, "add")
+            _check_label(label, self.agent, "add")
         for label in remove_labels:
-            _check_label(label, "remove")
+            _check_label(label, self.agent, "remove")
         if add_labels or remove_labels:
             update["labels"] = [{"add": label} for label in add_labels] + [{"remove": label} for label in remove_labels]
             changes.append("labels " + " ".join([f"+{x}" for x in add_labels] + [f"-{x}" for x in remove_labels]))
@@ -1360,6 +1362,9 @@ class AtlClient:
                     f"the new label list would change the labels only Ahmed sets ({', '.join(had) or 'none'} now); "
                     "keep them exactly as they are, or use --add-label and --remove-label for the others"
                 )
+            marks = [sorted(x for x in labels if x.lower() == TEST_WORK_LABEL) for labels in (new, current)]
+            if self.agent != "adam" and marks[0] != marks[1]:
+                raise AtlError(f"only Adam may add or remove the label '{TEST_WORK_LABEL}'; keep it as it is")
             fields["labels"] = new
             changes.append(f"labels = {', '.join(new) or '(none)'}")
         body: dict = {}
