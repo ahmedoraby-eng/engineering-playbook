@@ -671,14 +671,22 @@ FLOW = {
         "switch": "FLOW_APPROVE",
     },
 }
-# Salma's own test tickets (delegation R127, 27/12/2026): no one tests her test work, so her `submit` goes straight to
-# Adam. Only a DFP issue assigned to her; it stands in for FLOW["submit"] when she runs it.
+# Salma's own test tickets (delegation R127, 27/12/2026): the ones Adam marks with TEST_WORK_LABEL. No one tests her
+# test work, so her `submit` goes straight to Adam (it stands in for FLOW["submit"] when she runs it), and his `reject`
+# comes back to her. Only a DFP issue with the label; she starts and submits it only when it is assigned to her.
+TEST_WORK_LABEL = "test-work"
 OWN_TEST_SUBMIT = {
     "agents": ("salma",),
     "from": "In Development",
     "to": "Ready for Acceptance",
     "assign": ADAM_ACCOUNT,
 }
+
+
+def _is_test_work(issue: str, labels: list[str] | None) -> bool:
+    return issue.startswith("DFP-") and TEST_WORK_LABEL in (label.lower() for label in labels or [])
+
+
 # BASITA-151: the review guard. With FLOW_REVIEW_GUARD on, submit needs Architecture review green on the head of every
 # open PR that mentions the issue; approve always does, and needs at least one such PR. A PR whose review isn't required
 # is green, so submit works as before for it, and an issue with no open PR (work that isn't code) submits as before.
@@ -1668,11 +1676,13 @@ class AtlClient:
             raise AtlError(f"{issue}: already has the '{PICKED_LABEL}' label, not picking it up again")
         if in_testing_queue and self.agent != "salma":
             raise AtlError(f"{issue}: '{status}' is Salma's queue, {self.display} does not pull from it")
-        # Test work of her own (Ahmed's delegation R127, 27/12/2026): a DFP issue assigned to Salma also starts from
-        # Ready for Development.
+        # Test work of her own (Ahmed's delegation R127, 27/12/2026): a DFP issue labelled TEST_WORK_LABEL and assigned
+        # to Salma also starts from Ready for Development.
         assignee = (fields.get("assignee") or {}).get("accountId")
         own_test_work = (
-            issue.startswith("DFP-") and status.lower() == "ready for development" and assignee == SALMA_ACCOUNT
+            _is_test_work(issue, fields.get("labels"))
+            and status.lower() == "ready for development"
+            and assignee == SALMA_ACCOUNT
         )
         dfp_like = issue.startswith(tuple(f"{p}-" for p in DFP_LIKE))
         if self.agent == "salma" and dfp_like and not (in_testing_queue or own_test_work):
@@ -1979,6 +1989,7 @@ class AtlClient:
         numbered acceptance criteria in the description (BASITA-245 B1, the Definition of Ready made deterministic): G2
         refuses every send-back on an issue without them. It assigns before it moves, so running it again after a
         failure finishes the step. Needs read:jira-work and write:jira-work."""
+        issue = issue.strip().upper()  # every check below reads the project from the key
         data = self._call(
             "GET", "jira", f"/rest/api/3/issue/{issue}?fields=status,issuetype,fixVersions,description,labels,parent"
         )
@@ -2092,10 +2103,14 @@ class AtlClient:
         status = self.jira_status(issue)["name"]
         if status.lower() != step["from"].lower():
             raise AtlError(f"{issue}: status is '{status}', {action} only leaves '{step['from']}'")
-        if own_test_work:
-            data = self._call("GET", "jira", f"/rest/api/3/issue/{issue}?fields=assignee")["fields"]
-            if not issue.startswith("DFP-") or (data.get("assignee") or {}).get("accountId") != SALMA_ACCOUNT:
-                raise AtlError(f"{issue}: Salma submits only a DFP issue assigned to her (her own test work)")
+        test_work = False
+        if own_test_work or action == "reject":
+            data = self._call("GET", "jira", f"/rest/api/3/issue/{issue}?fields=assignee,labels")["fields"]
+            test_work = _is_test_work(issue, data.get("labels"))
+            if own_test_work and not (test_work and (data.get("assignee") or {}).get("accountId") == SALMA_ACCOUNT):
+                raise AtlError(
+                    f"{issue}: Salma submits only a DFP issue assigned to her and labelled '{TEST_WORK_LABEL}' by Adam"
+                )
         # approve is the reviewed step, so its guard always runs; submit's only with FLOW_REVIEW_GUARD on.
         if guarded and (action == "approve" or settings.get("FLOW_REVIEW_GUARD") == "on"):
             problems = review_guard(issue, action, prs, review)
@@ -2105,7 +2120,10 @@ class AtlClient:
             problem = self.mofa_placeholder_problem(issue)
             if problem:
                 raise AtlError(f"{issue}: accept waits for the placeholder answer (R141a): {problem}")
-        assignee = self._last_engineer(issue) if step["assign"] == LAST_ENGINEER else step["assign"]
+        if action == "reject" and test_work:
+            assignee = SALMA_ACCOUNT  # her own test work: no engineer to send it to
+        else:
+            assignee = self._last_engineer(issue) if step["assign"] == LAST_ENGINEER else step["assign"]
         moves = self._call("GET", "jira", f"/rest/api/3/issue/{issue}/transitions").get("transitions", [])
         chosen = next((t for t in moves if t["to"]["name"].lower() == step["to"].lower()), None)
         if not chosen:
