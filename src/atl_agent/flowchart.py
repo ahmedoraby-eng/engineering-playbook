@@ -83,6 +83,13 @@ OTHER_STEPS = {
         "to": "In Development",
         "assign": "same",
     },
+    "submit (own test work)": {
+        "command": "jira-flow",
+        "agents": ("salma",),
+        "from": "In Development",
+        "to": "Ready for Acceptance",
+        "assign": JIRA_ACCOUNTS["adam"],
+    },
     "dismiss": {
         "command": "jira-dismiss",
         "agents": ("salma",),

@@ -1036,13 +1036,14 @@ def test_flow_moves_and_assigns_the_next_person(agent, action, start, end, assig
 def test_flow_goes_back_to_the_last_engineer(agent, action, start):
     transport = FakeTransport(
         _status_issue(start, "indeterminate"),
+        *([(200, json.dumps({"fields": {"labels": []}}))] if action == "reject" else []),  # reject reads labels
         _changelog(("x", MALEK_ID), (MALEK_ID, HAYA_ID), (HAYA_ID, SALMA_ACCOUNT), (SALMA_ACCOUNT, ADAM_ACCOUNT)),
         _to(("Ready for Development", "new")),
         (204, ""),
         (204, ""),
     )
     assert client(transport, agent).jira_flow("DFP-1", action) == "Ready for Development"
-    assert transport.calls[3][3] == {"accountId": HAYA_ID}
+    assert transport.calls[-2][3] == {"accountId": HAYA_ID}
 
 
 def test_flow_finds_an_engineer_who_was_assigned_from_the_start():
@@ -1089,6 +1090,7 @@ def test_flow_goes_back_to_the_lead_who_submitted_it(action, start):
     nora = JIRA_ACCOUNTS["nora"]
     transport = FakeTransport(
         _status_issue(start, "indeterminate"),
+        *([(200, json.dumps({"fields": {"labels": []}}))] if action == "reject" else []),  # reject reads labels
         _changelog(("x", MALEK_ID), (MALEK_ID, nora), (nora, SALMA_ACCOUNT), (SALMA_ACCOUNT, ADAM_ACCOUNT)),
         _to(("Ready for Development", "new")),
         (204, ""),
@@ -1096,7 +1098,7 @@ def test_flow_goes_back_to_the_lead_who_submitted_it(action, start):
     )
     agent = "salma" if action == "fail" else "adam"
     client(transport, agent).jira_flow("DFP-1", action)
-    assert transport.calls[3][3] == {"accountId": nora}
+    assert transport.calls[-2][3] == {"accountId": nora}
 
 
 def test_flow_with_no_one_who_works_dfp_in_the_history_changes_nothing():
@@ -1109,7 +1111,6 @@ def test_flow_with_no_one_who_works_dfp_in_the_history_changes_nothing():
 @pytest.mark.parametrize(
     "agent, action",
     [
-        ("salma", "submit"),
         ("adam", "submit"),
         ("malek", "pass"),
         ("adam", "pass"),

@@ -53,7 +53,7 @@ class Workflow:
             fields = {
                 "status": {"name": self.status, "statusCategory": {"key": CATEGORY[self.status]}},
                 "issuetype": {"name": self.type},
-                "labels": [],
+                "labels": getattr(self, "labels", []),
                 **({"assignee": self.assignee} if getattr(self, "assignee", None) else {}),
                 "fixVersions": [{"id": "5", "released": False}],
                 # jira-ready needs numbered acceptance criteria (BASITA-245 B1); the flow under test is the statuses.
@@ -83,7 +83,12 @@ def run(action: str, status: str) -> str:
         salma.jira_start("DFP-1")
     elif action == "start (own test work)":
         flow.assignee = {"accountId": SALMA_ACCOUNT}
+        flow.labels = ["test-work"]
         salma.jira_start("DFP-1")
+    elif action == "submit (own test work)":
+        flow.assignee = {"accountId": SALMA_ACCOUNT}
+        flow.labels = ["test-work"]
+        salma.jira_flow("DFP-1", "submit")
     elif action == "dismiss":
         salma.jira_dismiss("DFP-1", "Duplicate")
     else:

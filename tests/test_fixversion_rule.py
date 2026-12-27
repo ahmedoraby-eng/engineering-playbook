@@ -6,7 +6,7 @@ import json
 import pytest
 
 from atl_agent import AtlClient, AtlError
-from atl_agent.client import SALMA_ACCOUNT
+from atl_agent.client import ADAM_ACCOUNT, SALMA_ACCOUNT
 from atl_agent.fixversion import has_unreleased, in_scope, load_scope
 
 TOKEN = "tok-" + "x" * 12
@@ -201,8 +201,8 @@ def test_mofa_is_in_the_fix_version_scope():
     assert not in_scope("MOFA-1", "Task", ["project-plan"], scope)
 
 
-def own(assignee, status="Ready for Development"):
-    status_code, body = issue("Task", (OPEN,), status=status)
+def own(assignee, status="Ready for Development", labels=("test-work",)):
+    status_code, body = issue("Task", (OPEN,), labels, status=status)
     data = json.loads(body)
     data["fields"]["assignee"] = {"accountId": assignee}
     return (status_code, json.dumps(data))
@@ -226,3 +226,63 @@ def test_salma_still_pulls_nothing_else(key, assignee, status):
     with pytest.raises(AtlError, match="pulls only from"):
         client(transport, "salma").jira_start(key)
     assert len(transport.calls) == 1
+
+
+def test_start_reads_a_lowercase_key_like_any_other():
+    transport = FakeTransport(own("someone-else"))
+    with pytest.raises(AtlError, match="DFP-9: in DFP Salma pulls only from"):
+        client(transport, "salma").jira_start("dfp-9")
+    assert "/issue/DFP-9?" in transport.calls[0][1]
+
+
+def submit_replies(assignee, labels=("test-work",)):
+    status = (
+        200,
+        json.dumps({"fields": {"status": {"name": "In Development", "statusCategory": {"key": "indeterminate"}}}}),
+    )
+    who = (200, json.dumps({"fields": {"assignee": {"accountId": assignee}, "labels": list(labels)}}))
+    moves = (200, json.dumps({"transitions": [{"id": "5", "to": {"name": "Ready for Acceptance"}}]}))
+    return status, who, moves, (204, ""), (204, "")
+
+
+def test_salma_submits_her_own_test_work_to_adam():
+    transport = FakeTransport(*submit_replies(SALMA_ACCOUNT))
+    moved = client(transport, "salma").jira_flow("dfp-9", "submit", settings={})
+    assert moved == "Ready for Acceptance"
+    assert transport.calls[3][2] == {"accountId": ADAM_ACCOUNT}
+
+
+@pytest.mark.parametrize(("key", "assignee"), [("DFP-9", "someone-else"), ("MOFA-9", SALMA_ACCOUNT)])
+def test_salma_submits_nothing_else(key, assignee):
+    transport = FakeTransport(*submit_replies(assignee))
+    with pytest.raises(AtlError, match="only a DFP issue assigned to her"):
+        client(transport, "salma").jira_flow(key, "submit", settings={})
+    assert [c[0] for c in transport.calls] == ["GET", "GET"]
+
+
+def test_salma_needs_the_test_work_label_to_start_or_submit():
+    transport = FakeTransport(own(SALMA_ACCOUNT, labels=()))
+    with pytest.raises(AtlError, match="pulls only from"):
+        client(transport, "salma").jira_start("DFP-9")
+    transport = FakeTransport(*submit_replies(SALMA_ACCOUNT, labels=()))
+    with pytest.raises(AtlError, match="labelled 'test-work'"):
+        client(transport, "salma").jira_flow("DFP-9", "submit", settings={})
+    assert [c[0] for c in transport.calls] == ["GET", "GET"]
+
+
+@pytest.mark.parametrize("assignee_now", [ADAM_ACCOUNT, "someone-else"])
+def test_reject_sends_test_work_back_to_salma_without_reading_history(assignee_now):
+    status = (200, json.dumps({"fields": {"status": {"name": "Ready for Acceptance", "statusCategory": {"key": "x"}}}}))
+    who = (200, json.dumps({"fields": {"assignee": {"accountId": assignee_now}, "labels": ["Test-Work"]}}))
+    moves = (200, json.dumps({"transitions": [{"id": "9", "to": {"name": "Ready for Development"}}]}))
+    transport = FakeTransport(status, who, moves, (204, ""), (204, ""))
+    assert client(transport, "adam").jira_flow("DFP-9", "reject", settings={}) == "Ready for Development"
+    assert transport.calls[3][2] == {"accountId": SALMA_ACCOUNT}
+    assert not any("changelog" in c[1] for c in transport.calls)
+
+
+def test_ready_reads_a_lowercase_key_like_any_other():
+    transport = FakeTransport(issue("Story", (), status="Refinement"))
+    with pytest.raises(AtlError):
+        client(transport, "adam").jira_ready("dfp-9", "malek")
+    assert "/issue/DFP-9?" in transport.calls[0][1]
