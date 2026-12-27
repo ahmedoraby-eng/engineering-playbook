@@ -588,7 +588,7 @@ READY_STATUSES = ("ready", "ready for development")
 READY_NOT_FOR = ("adam", "salma")  # pickup doesn't start them on Ready for Development
 # DFP queues (operating model 4.3 items 11 and 12): a `Ready for ...` status is a queue, an `In ...` status
 # means someone is working. Salma pulls only from Ready for Testing, into In Testing, and no other agent
-# pulls from it; in DFP she pulls from nothing else.
+# pulls from it; in DFP she pulls from nothing else, except her own assigned issues in Ready for Development (R127).
 TESTING_QUEUE = "ready for testing"
 CLOSE_REASONS = ("Not a Bug", "Already Fixed", "Duplicate", "Business Requirement")
 SALMA_ACCOUNT = "712020:a11d40c9-5c21-4caf-8743-b118b75cd9d2"
@@ -1659,7 +1659,14 @@ class AtlClient:
             raise AtlError(f"{issue}: already has the '{PICKED_LABEL}' label, not picking it up again")
         if in_testing_queue and self.agent != "salma":
             raise AtlError(f"{issue}: '{status}' is Salma's queue, {self.display} does not pull from it")
-        if self.agent == "salma" and issue.startswith(tuple(f"{p}-" for p in DFP_LIKE)) and not in_testing_queue:
+        # Test work of her own (Ahmed's delegation R127, 27/12/2026): a DFP issue assigned to Salma also starts from
+        # Ready for Development.
+        assignee = (fields.get("assignee") or {}).get("accountId")
+        own_test_work = (
+            issue.startswith("DFP-") and status.lower() == "ready for development" and assignee == SALMA_ACCOUNT
+        )
+        dfp_like = issue.startswith(tuple(f"{p}-" for p in DFP_LIKE))
+        if self.agent == "salma" and dfp_like and not (in_testing_queue or own_test_work):
             lane = issue[: issue.index("-")]
             raise AtlError(f"{issue}: in {lane} Salma pulls only from 'Ready for Testing', not '{status}'")
         if not in_testing_queue and fields["status"]["statusCategory"]["key"] != "new":

@@ -76,6 +76,13 @@ OTHER_STEPS = {
         "to": "In Testing",
         "assign": "same",
     },
+    "start (own test work)": {
+        "command": "jira-start",
+        "agents": ("salma",),
+        "from": "Ready for Development",
+        "to": "In Development",
+        "assign": "same",
+    },
     "dismiss": {
         "command": "jira-dismiss",
         "agents": ("salma",),
