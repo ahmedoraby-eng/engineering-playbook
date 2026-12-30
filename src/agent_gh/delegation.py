@@ -209,6 +209,18 @@ def _pages(read: Call, path: str, key: str | None = None) -> list:
         page += 1
 
 
+def _newest_per_name(runs: list) -> list:
+    """Only the newest run of each app's check name. GitHub's filter=latest works per check suite, so a failure that a
+    later suite replaced on the same head is still listed. Check run ids grow with creation, and a queued run has no
+    started_at yet, so the id decides."""
+    newest: dict = {}
+    for run in runs:
+        key = ((run.get("app") or {}).get("id"), run.get("name"))
+        if key not in newest or (run.get("id") or 0) > (newest[key].get("id") or 0):
+            newest[key] = run
+    return list(newest.values())
+
+
 def _is_architecture_review(name: str) -> bool:
     return name == ARCHITECTURE_REVIEW or name.endswith(f" / {ARCHITECTURE_REVIEW}")
 
@@ -306,7 +318,7 @@ def check_merge(
         ok("the PR is open, targets main, isn't a draft and has no conflict")
 
     # 3. Checks and statuses on the head.
-    runs = _pages(read, f"/repos/{repo}/commits/{head}/check-runs?filter=latest", "check_runs")
+    runs = _newest_per_name(_pages(read, f"/repos/{repo}/commits/{head}/check-runs?filter=latest", "check_runs"))
     not_green = sorted(
         f"{r.get('name')} ({r.get('conclusion') or r.get('status')})"
         for r in runs
