@@ -57,7 +57,8 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: ${{ inputs.node-version }}
-          cache: npm
+          # The Mac runners keep ~/.npm between jobs; uploading it to GitHub's cache held a runner 13 min (BASITA-262).
+          cache: ${{ runner.environment == 'github-hosted' && 'npm' || '' }}
       - run: npm ci
       - run: ${{ inputs.build-command }}
       - run: ${{ inputs.test-command }}
